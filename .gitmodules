@@ -1,0 +1,4 @@
+[submodule "upstream/KiCad_Thermal_Sim"]
+	path = upstream/KiCad_Thermal_Sim
+	url = https://github.com/PoeAlex/KiCad_Thermal_Sim.git
+	branch = master
