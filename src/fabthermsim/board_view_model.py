@@ -110,6 +110,161 @@ def _bboxes_intersect(
     return not (a[2] < b[0] or a[0] > b[2] or a[3] < b[1] or a[1] > b[3])
 
 
+def _track_bbox(
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    width_mm: float,
+) -> Tuple[float, float, float, float]:
+    """Return tight ``(x_min, y_min, x_max, y_max)`` bounding box for a track segment."""
+    hw = 0.5 * max(0.0, width_mm)
+    if x0 <= x1:
+        bx0, bx1 = x0 - hw, x1 + hw
+    else:
+        bx0, bx1 = x1 - hw, x0 + hw
+    if y0 <= y1:
+        by0, by1 = y0 - hw, y1 + hw
+    else:
+        by0, by1 = y1 - hw, y0 + hw
+    return (bx0, by0, bx1, by1)
+
+
+def decimate_screen_points(
+    pts: Sequence[Tuple[float, float]],
+    min_dist_px: float = 1.5,
+    *,
+    closed: bool = True,
+) -> List[Tuple[float, float]]:
+    """Decimate consecutive screen-space points closer than ``min_dist_px``.
+
+    Preserves overall polygon/polyline shape with zero visible loss while
+    collapsing dense copper-pour vertices that map to sub-pixel distances.
+    """
+    n = len(pts)
+    if min_dist_px <= 0.0 or n <= (6 if closed else 2):
+        return [(float(px), float(py)) for px, py in pts]
+
+    min_sq = float(min_dist_px) * float(min_dist_px)
+    x0 = float(pts[0][0])
+    y0 = float(pts[0][1])
+    out: List[Tuple[float, float]] = [(x0, y0)]
+    lx, ly = x0, y0
+
+    if closed:
+        for px, py in pts[1:]:
+            fx = float(px)
+            fy = float(py)
+            dx = fx - lx
+            dy = fy - ly
+            if dx * dx + dy * dy >= min_sq:
+                out.append((fx, fy))
+                lx, ly = fx, fy
+        if len(out) > 3:
+            dx = out[-1][0] - x0
+            dy = out[-1][1] - y0
+            if dx * dx + dy * dy < min_sq:
+                out.pop()
+        if len(out) < 3:
+            out = [
+                (x0, y0),
+                (float(pts[n // 3][0]), float(pts[n // 3][1])),
+                (float(pts[(2 * n) // 3][0]), float(pts[(2 * n) // 3][1])),
+            ]
+        return out
+
+    for px, py in pts[1:-1]:
+        fx = float(px)
+        fy = float(py)
+        dx = fx - lx
+        dy = fy - ly
+        if dx * dx + dy * dy >= min_sq:
+            out.append((fx, fy))
+            lx, ly = fx, fy
+    ex = float(pts[-1][0])
+    ey = float(pts[-1][1])
+    if (ex - lx) ** 2 + (ey - ly) ** 2 > 1e-12 or len(out) == 1:
+        out.append((ex, ey))
+    return out
+
+
+def project_and_decimate_points(
+    pts_mm: Sequence[Tuple[float, float]],
+    center_x_mm: float,
+    center_y_mm: float,
+    scale_px_per_mm: float,
+    half_w: float,
+    half_h: float,
+    min_dist_px: float = 1.5,
+    *,
+    closed: bool = True,
+) -> List[Tuple[float, float]]:
+    """Project world mm coordinates to screen pixels and decimate in a single pass."""
+    n = len(pts_mm)
+    if n == 0:
+        return []
+    if min_dist_px <= 0.0 or n <= (6 if closed else 2):
+        return [
+            (
+                (wx - center_x_mm) * scale_px_per_mm + half_w,
+                (wy - center_y_mm) * scale_px_per_mm + half_h,
+            )
+            for wx, wy in pts_mm
+        ]
+
+    min_sq = float(min_dist_px) * float(min_dist_px)
+    wx0, wy0 = pts_mm[0]
+    sx0 = (wx0 - center_x_mm) * scale_px_per_mm + half_w
+    sy0 = (wy0 - center_y_mm) * scale_px_per_mm + half_h
+    out: List[Tuple[float, float]] = [(sx0, sy0)]
+    lx, ly = sx0, sy0
+
+    if closed:
+        for wx, wy in pts_mm[1:]:
+            sx = (wx - center_x_mm) * scale_px_per_mm + half_w
+            sy = (wy - center_y_mm) * scale_px_per_mm + half_h
+            dx = sx - lx
+            dy = sy - ly
+            if dx * dx + dy * dy >= min_sq:
+                out.append((sx, sy))
+                lx, ly = sx, sy
+        if len(out) > 3:
+            dx = out[-1][0] - sx0
+            dy = out[-1][1] - sy0
+            if dx * dx + dy * dy < min_sq:
+                out.pop()
+        if len(out) < 3:
+            w1x, w1y = pts_mm[n // 3]
+            w2x, w2y = pts_mm[(2 * n) // 3]
+            out = [
+                (sx0, sy0),
+                (
+                    (w1x - center_x_mm) * scale_px_per_mm + half_w,
+                    (w1y - center_y_mm) * scale_px_per_mm + half_h,
+                ),
+                (
+                    (w2x - center_x_mm) * scale_px_per_mm + half_w,
+                    (w2y - center_y_mm) * scale_px_per_mm + half_h,
+                ),
+            ]
+        return out
+
+    for wx, wy in pts_mm[1:-1]:
+        sx = (wx - center_x_mm) * scale_px_per_mm + half_w
+        sy = (wy - center_y_mm) * scale_px_per_mm + half_h
+        dx = sx - lx
+        dy = sy - ly
+        if dx * dx + dy * dy >= min_sq:
+            out.append((sx, sy))
+            lx, ly = sx, sy
+    wex, wey = pts_mm[-1]
+    ex = (wex - center_x_mm) * scale_px_per_mm + half_w
+    ey = (wey - center_y_mm) * scale_px_per_mm + half_h
+    if (ex - lx) ** 2 + (ey - ly) ** 2 > 1e-12 or len(out) == 1:
+        out.append((ex, ey))
+    return out
+
+
 def _point_in_polygon(
     px: float,
     py: float,
@@ -347,6 +502,14 @@ class ArcRenderItem:
     net_name: str = ""
     bbox_mm: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
 
+    def __post_init__(self) -> None:
+        if self.bbox_mm == (0.0, 0.0, 0.0, 0.0) and self.points_mm:
+            object.__setattr__(
+                self,
+                "bbox_mm",
+                _bbox_from_points(self.points_mm, pad_mm=0.5 * max(0.0, self.width_mm)),
+            )
+
 
 @dataclass(frozen=True)
 class ZoneRenderItem:
@@ -356,6 +519,10 @@ class ZoneRenderItem:
     holes_mm: Tuple[Tuple[Tuple[float, float], ...], ...] = ()
     net_name: str = ""
     bbox_mm: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+
+    def __post_init__(self) -> None:
+        if self.bbox_mm == (0.0, 0.0, 0.0, 0.0) and self.outer_mm:
+            object.__setattr__(self, "bbox_mm", _bbox_from_points(self.outer_mm))
 
 
 @dataclass
@@ -370,6 +537,14 @@ class LayerRenderData:
     tracks: List[Tuple[float, float, float, float, float, str]] = field(default_factory=list)
     arcs: List[ArcRenderItem] = field(default_factory=list)
     zones: List[ZoneRenderItem] = field(default_factory=list)
+    track_bboxes: List[Tuple[float, float, float, float]] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if len(self.track_bboxes) != len(self.tracks):
+            self.track_bboxes = [
+                _track_bbox(x0, y0, x1, y1, w_mm)
+                for x0, y0, x1, y1, w_mm, _ in self.tracks
+            ]
 
     @property
     def color(self) -> Tuple[int, int, int]:
@@ -387,6 +562,16 @@ class ViaRenderItem:
     drill_mm: float
     layer_indices: Tuple[int, ...]
     net_name: str = ""
+    bbox_mm: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+
+    def __post_init__(self) -> None:
+        if self.bbox_mm == (0.0, 0.0, 0.0, 0.0) and self.outer_d_mm > 0.0:
+            r = 0.5 * max(0.0, self.outer_d_mm)
+            object.__setattr__(
+                self,
+                "bbox_mm",
+                (self.x_mm - r, self.y_mm - r, self.x_mm + r, self.y_mm + r),
+            )
 
 
 @dataclass(frozen=True)
@@ -398,6 +583,18 @@ class Eco1RegionItem:
     width_mm: float
     height_mm: float
     outline_mm: Tuple[Tuple[float, float], ...] = ()
+    bbox_mm: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+
+    def __post_init__(self) -> None:
+        if self.bbox_mm == (0.0, 0.0, 0.0, 0.0):
+            if self.outline_mm:
+                object.__setattr__(self, "bbox_mm", _bbox_from_points(self.outline_mm))
+            elif self.width_mm > 0.0 or self.height_mm > 0.0:
+                object.__setattr__(
+                    self,
+                    "bbox_mm",
+                    (self.x_mm, self.y_mm, self.x_mm + self.width_mm, self.y_mm + self.height_mm),
+                )
 
 
 @dataclass(frozen=True)
@@ -466,10 +663,14 @@ class PadHitItem:
             d = math.hypot(x_mm - self.x_mm, y_mm - self.y_mm)
             return max(0.0, d - r)
 
-        rad = math.radians(self.rotation_deg)
-        cos_a = math.cos(rad)
-        sin_a = math.sin(rad)
-        lx, ly = _world_to_local_ydown(x_mm, y_mm, self.x_mm, self.y_mm, cos_a, sin_a)
+        if self.rotation_deg == 0.0:
+            lx = x_mm - self.x_mm
+            ly = y_mm - self.y_mm
+        else:
+            rad = math.radians(self.rotation_deg)
+            cos_a = math.cos(rad)
+            sin_a = math.sin(rad)
+            lx, ly = _world_to_local_ydown(x_mm, y_mm, self.x_mm, self.y_mm, cos_a, sin_a)
 
         if shape == "rect":
             dx = max(0.0, abs(lx) - hw)
@@ -959,8 +1160,14 @@ class BoardViewModel:
     nets: List[str]
     board_outline_mm: Optional[Tuple[Tuple[float, float], ...]] = None
     board_outline_holes_mm: Tuple[Tuple[Tuple[float, float], ...], ...] = ()
+    board_version: int = 0
+    heatsink_version: int = 0
     _pad_by_key: Dict[str, PadHitItem] = field(default_factory=dict, init=False, repr=False)
     _pad_by_name: Dict[str, PadHitItem] = field(default_factory=dict, init=False, repr=False)
+    _grid_cell_size_mm: float = field(default=2.0, init=False, repr=False)
+    _pad_grid: Dict[Tuple[int, int], List[PadHitItem]] = field(default_factory=dict, init=False, repr=False)
+    _oversize_pads: List[PadHitItem] = field(default_factory=list, init=False, repr=False)
+    _indexed_pad_count: int = field(default=-1, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self._rebuild_pad_indices()
@@ -968,6 +1175,12 @@ class BoardViewModel:
     def _rebuild_pad_indices(self) -> None:
         self._pad_by_key = {}
         self._pad_by_name = {}
+        cs = self._grid_cell_size_mm if self._grid_cell_size_mm > 0.0 else 2.0
+        inv_cs = 1.0 / cs
+        grid: Dict[Tuple[int, int], List[PadHitItem]] = {}
+        oversize: List[PadHitItem] = []
+        m_floor = math.floor
+
         for pad in self.pads:
             if pad.pad_key and pad.pad_key not in self._pad_by_key:
                 self._pad_by_key[pad.pad_key] = pad
@@ -976,6 +1189,73 @@ class BoardViewModel:
             desc_name = str(pad.descriptor.get("name", "") or "")
             if desc_name and desc_name not in self._pad_by_name:
                 self._pad_by_name[desc_name] = pad
+
+            bx0, by0, bx1, by1 = pad.bbox_mm
+            gx0 = m_floor(bx0 * inv_cs)
+            gx1 = m_floor(bx1 * inv_cs)
+            gy0 = m_floor(by0 * inv_cs)
+            gy1 = m_floor(by1 * inv_cs)
+            if (gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 256:
+                oversize.append(pad)
+            else:
+                for gx in range(gx0, gx1 + 1):
+                    for gy in range(gy0, gy1 + 1):
+                        cell = (gx, gy)
+                        bucket = grid.get(cell)
+                        if bucket is None:
+                            grid[cell] = [pad]
+                        else:
+                            bucket.append(pad)
+
+        self._pad_grid = grid
+        self._oversize_pads = oversize
+        self._indexed_pad_count = len(self.pads)
+
+    def query_pads_in_bounds(
+        self,
+        x0_mm: float,
+        y0_mm: float,
+        x1_mm: float,
+        y1_mm: float,
+    ) -> List[PadHitItem]:
+        """Return candidate pads whose bounding box may intersect ``[x0, x1] x [y0, y1]``."""
+        if self._indexed_pad_count != len(self.pads):
+            self._rebuild_pad_indices()
+        if not self.pads:
+            return []
+
+        cs = self._grid_cell_size_mm if self._grid_cell_size_mm > 0.0 else 2.0
+        inv_cs = 1.0 / cs
+        rx0, rx1 = (min(x0_mm, x1_mm), max(x0_mm, x1_mm))
+        ry0, ry1 = (min(y0_mm, y1_mm), max(y0_mm, y1_mm))
+        gx0 = math.floor(rx0 * inv_cs)
+        gx1 = math.floor(rx1 * inv_cs)
+        gy0 = math.floor(ry0 * inv_cs)
+        gy1 = math.floor(ry1 * inv_cs)
+
+        n_cells = (gx1 - gx0 + 1) * (gy1 - gy0 + 1)
+        if n_cells > 1024 or n_cells > len(self.pads) * 2:
+            return list(self.pads)
+
+        grid = self._pad_grid
+        seen: Set[int] = set()
+        out: List[PadHitItem] = []
+        for gx in range(gx0, gx1 + 1):
+            for gy in range(gy0, gy1 + 1):
+                bucket = grid.get((gx, gy))
+                if bucket is None:
+                    continue
+                for pad in bucket:
+                    pid = id(pad)
+                    if pid not in seen:
+                        seen.add(pid)
+                        out.append(pad)
+        for pad in self._oversize_pads:
+            pid = id(pad)
+            if pid not in seen:
+                seen.add(pid)
+                out.append(pad)
+        return out
 
     def find_pad_by_key(self, pad_key: str) -> Optional[PadHitItem]:
         """Look up a ``PadHitItem`` by its stable ``pad_key``."""
@@ -1001,6 +1281,7 @@ class BoardViewModel:
             if norm is not None:
                 normalized.append(norm)
         self.heatsink_regions[:] = normalized
+        self.heatsink_version += 1
         return self.heatsink_regions
 
     def net_bounds_mm(self, net_name: str) -> Optional[Tuple[float, float, float, float]]:
@@ -1288,6 +1569,7 @@ class BoardViewModel:
                         outer_d_mm = max(drill_mm, float(item.GetWidth()) * 1e-6)
                     except Exception:
                         outer_d_mm = drill_mm
+                r_via = 0.5 * max(0.0, outer_d_mm)
                 vias.append(
                     ViaRenderItem(
                         x_mm=vx,
@@ -1296,6 +1578,7 @@ class BoardViewModel:
                         drill_mm=drill_mm,
                         layer_indices=tuple(via_indices),
                         net_name=t_net,
+                        bbox_mm=(vx - r_via, vy - r_via, vx + r_via, vy + r_via),
                     )
                 )
                 continue
@@ -1341,15 +1624,15 @@ class BoardViewModel:
             try:
                 s_pt = item.GetStart()
                 e_pt = item.GetEnd()
+                tx0 = float(s_pt.x) * 1e-6
+                ty0 = float(s_pt.y) * 1e-6
+                tx1 = float(e_pt.x) * 1e-6
+                ty1 = float(e_pt.y) * 1e-6
                 layers[l_idx].tracks.append(
-                    (
-                        float(s_pt.x) * 1e-6,
-                        float(s_pt.y) * 1e-6,
-                        float(e_pt.x) * 1e-6,
-                        float(e_pt.y) * 1e-6,
-                        width_mm,
-                        t_net,
-                    )
+                    (tx0, ty0, tx1, ty1, width_mm, t_net)
+                )
+                layers[l_idx].track_bboxes.append(
+                    _track_bbox(tx0, ty0, tx1, ty1, width_mm)
                 )
             except Exception:
                 continue
@@ -1659,6 +1942,7 @@ class BoardViewModel:
                         width_mm=w,
                         height_mm=h,
                         outline_mm=outline_pts,
+                        bbox_mm=_bbox_from_points(outline_pts),
                     )
                 )
         else:
@@ -1695,6 +1979,7 @@ class BoardViewModel:
                                 (dx + dw, dy + dh),
                                 (dx, dy + dh),
                             ),
+                            bbox_mm=(dx, dy, dx + dw, dy + dh),
                         )
                     )
                 except Exception:
@@ -1882,6 +2167,25 @@ class BoardViewport:
         x1, y1 = self.screen_to_world(float(self.canvas_w), float(self.canvas_h))
         return (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
 
+    def project_poly_decimated(
+        self,
+        pts_mm: Sequence[Tuple[float, float]],
+        min_dist_px: float = 1.5,
+        *,
+        closed: bool = True,
+    ) -> List[Tuple[float, float]]:
+        """Project world mm polygon/polyline points to screen pixels with decimation."""
+        return project_and_decimate_points(
+            pts_mm,
+            self.center_x_mm,
+            self.center_y_mm,
+            self.scale_px_per_mm,
+            0.5 * float(self.canvas_w),
+            0.5 * float(self.canvas_h),
+            min_dist_px=min_dist_px,
+            closed=closed,
+        )
+
 
 # ---------------------------------------------------------------------------
 # BoardSelectionState
@@ -2065,7 +2369,11 @@ class BoardSelectionState:
         best_key: Optional[Tuple[Any, ...]] = None
         best_pad: Optional[PadHitItem] = None
 
-        for pad in view_model.pads:
+        q_tol = eff_tol + 1e-9
+        candidates = view_model.query_pads_in_bounds(
+            x_mm - q_tol, y_mm - q_tol, x_mm + q_tol, y_mm + q_tol
+        )
+        for pad in candidates:
             if not self._matches_net_filter(pad):
                 continue
             vis_layers = self._pad_visible_layer_indices(pad)
@@ -2133,7 +2441,8 @@ class BoardSelectionState:
         ry0, ry1 = (min(float(y0_mm), float(y1_mm)), max(float(y0_mm), float(y1_mm)))
 
         matched: List[PadHitItem] = []
-        for pad in view_model.pads:
+        candidates = view_model.query_pads_in_bounds(rx0, ry0, rx1, ry1)
+        for pad in candidates:
             if not self._matches_net_filter(pad):
                 continue
             if not self._pad_visible_layer_indices(pad):
@@ -2286,5 +2595,7 @@ __all__ = [
     "BoardSelectionState",
     "VALID_INTERACTION_MODES",
     "default_layer_color",
+    "decimate_screen_points",
+    "project_and_decimate_points",
     "normalize_drag_rect",
 ]

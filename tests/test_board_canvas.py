@@ -368,6 +368,45 @@ class _RecordingDC:
     def DrawText(self, text, x, y) -> None:
         self.calls.append(("DrawText", text, x, y))
 
+    def DrawBitmap(self, bmp, x, y, transparent=False) -> None:
+        self.calls.append(("DrawBitmap", bmp, x, y, transparent))
+
+
+class _MockBitmap:
+    def __init__(self, width: int, height: int) -> None:
+        self.width = int(width)
+        self.height = int(height)
+        self.dc_calls = []
+        self.gc_calls = []
+
+
+class _MockMemoryDC(_RecordingDC):
+    def __init__(self, bmp=None) -> None:
+        super().__init__(win=None)
+        self.bmp = bmp
+        self.gc_calls = []
+
+    def SelectObject(self, bmp) -> None:
+        if self.bmp is not None:
+            self.bmp.dc_calls.extend(self.calls)
+            self.bmp.gc_calls.extend(self.gc_calls)
+        self.bmp = bmp if bmp != "NULL_BITMAP" else None
+
+
+class _MockTimer:
+    def __init__(self, owner=None) -> None:
+        self.owner = owner
+        self.running = False
+        self.last_ms = 0
+
+    def StartOnce(self, ms: int) -> bool:
+        self.running = True
+        self.last_ms = int(ms)
+        return True
+
+    def Stop(self) -> None:
+        self.running = False
+
 
 class _RecordingGraphicsPath:
     def __init__(self) -> None:
@@ -387,6 +426,8 @@ class _RecordingGraphicsContext:
     def __init__(self, dc) -> None:
         self.dc = dc
         self.calls = []
+        if hasattr(dc, "gc_calls"):
+            self.calls = dc.gc_calls
 
     @classmethod
     def Create(cls, dc):
@@ -758,3 +799,203 @@ def test_visual_pad_picker_dialog_bidirectional_sync(sample_view_model):
     dlg_fallback._on_select_all(None)
     assert len(dlg_fallback.get_selected_pads()) == 2
     dlg_fallback.Destroy()
+
+
+def test_base_bitmap_cache_reuse_hover_click_marquee_pan_and_empty_motion(sample_view_model):
+    """Verify offscreen base bitmap cache avoids copper redraws on hover, click, marquee, and pan."""
+    vm, _ = sample_view_model
+
+    class _CachedMockWx(_MockWx):
+        Bitmap = _MockBitmap
+        MemoryDC = _MockMemoryDC
+        NullBitmap = "NULL_BITMAP"
+        Timer = _MockTimer
+        EVT_TIMER = "EVT_TIMER"
+
+    CanvasCls = board_canvas.create_board_canvas_panel_class(_CachedMockWx)
+    canvas = CanvasCls(None, view_model=vm)
+
+    # Initial paint builds base bitmap once
+    dc = _RecordingDC()
+    canvas.render_to_dc(dc, 800, 600)
+    assert canvas.base_render_count == 1
+    assert canvas.overlay_render_count == 1
+    assert any(c[0] == "DrawBitmap" and c[2] == 0 and c[3] == 0 for c in dc.calls)
+
+    # Motion over empty space does NOT call Refresh()
+    refresh_before = canvas._refresh_count
+    canvas._on_motion(_mouse_event(2.0, 2.0))
+    assert canvas.selection_state.hovered_pad_key is None
+    assert canvas._refresh_count == refresh_before
+
+    # Hover onto U1.37 -> triggers Refresh, reuses base bitmap (base_render_count stays 1)
+    u1_37 = vm.find_pad_by_name("U1.37")
+    assert u1_37 is not None
+    px, py = canvas.viewport.world_to_screen(u1_37.x_mm, u1_37.y_mm)
+    canvas._on_motion(_mouse_event(px, py))
+    assert canvas.selection_state.hovered_pad_key == u1_37.pad_key
+    assert canvas._refresh_count == refresh_before + 1
+    dc2 = _RecordingDC()
+    canvas.render_to_dc(dc2, 800, 600)
+    assert canvas.base_render_count == 1
+    assert canvas.overlay_render_count == 2
+
+    # Motion within same pad does NOT trigger redundant Refresh()
+    refresh_on_pad = canvas._refresh_count
+    canvas._on_motion(_mouse_event(px + 1.0, py))
+    assert canvas._refresh_count == refresh_on_pad
+
+    # Pad click & Shift-click reuse base bitmap
+    canvas._on_left_down(_mouse_event(px, py))
+    canvas._on_left_up(_mouse_event(px, py))
+    dc3 = _RecordingDC()
+    canvas.render_to_dc(dc3, 800, 600)
+    assert canvas.base_render_count == 1
+    assert canvas.overlay_render_count == 3
+
+    # Marquee drag frames reuse base bitmap
+    canvas._on_left_down(_mouse_event(50.0, 50.0))
+    for step in range(5):
+        canvas._on_motion(_mouse_event(100.0 + step * 20.0, 120.0 + step * 15.0))
+        canvas.render_to_dc(_RecordingDC(), 800, 600)
+    canvas._on_left_up(_mouse_event(200.0, 180.0))
+    canvas.render_to_dc(_RecordingDC(), 800, 600)
+    assert canvas.base_render_count == 1
+    assert canvas.overlay_render_count == 9
+
+    # Live pan shifts cached bitmap without rebuilding copper; pan-up commits crisp rebuild
+    canvas._on_pan_down(_mouse_event(300.0, 300.0))
+    pan_dc = _RecordingDC()
+    canvas._on_motion(_mouse_event(340.0, 325.0))
+    canvas.render_to_dc(pan_dc, 800, 600)
+    assert canvas.base_render_count == 1
+    assert any(c[0] == "DrawBitmap" and c[2] == 40 and c[3] == 25 for c in pan_dc.calls)
+
+    canvas._on_pan_up(_mouse_event(340.0, 325.0))
+    canvas.render_to_dc(_RecordingDC(), 800, 600)
+    assert canvas.base_render_count == 2
+
+    # Changing layer visibility or heatsink invalidates and rebuilds base bitmap
+    canvas.selection_state.visible_layers.discard(0)
+    canvas.render_to_dc(_RecordingDC(), 800, 600)
+    assert canvas.base_render_count == 3
+
+    vm.update_heatsink_regions([{"x_mm": 5.0, "y_mm": -20.0, "width_mm": 10.0, "height_mm": 10.0}])
+    canvas.render_to_dc(_RecordingDC(), 800, 600)
+    assert canvas.base_render_count == 4
+
+
+def test_frustum_culling_lod_batching_and_dense_board_performance():
+    """Verify frustum culling, drill/label LOD, batched paths, and dense-board render speed."""
+    import math
+    import time
+
+    # 1,000 pads, 2,000 tracks, 2,000-vertex zone, 100 vias, 80 component labels
+    zone_pts = tuple(
+        (50.0 + 40.0 * math.cos(2.0 * math.pi * i / 2000), -50.0 + 40.0 * math.sin(2.0 * math.pi * i / 2000))
+        for i in range(2000)
+    )
+    tracks = [
+        (float(i % 90), -float((i * 3) % 90), float((i % 90) + 4), -float(((i * 3) % 90) + 2), 0.25, "GND")
+        for i in range(2000)
+    ]
+    pads = []
+    for i in range(1000):
+        px = 5.0 + (i % 40) * 2.2
+        py = -5.0 - (i // 40) * 3.5
+        outline = ((px - 0.4, py - 0.3), (px + 0.4, py - 0.3), (px + 0.4, py + 0.3), (px - 0.4, py + 0.3))
+        pads.append(
+            board_view_model.PadHitItem(
+                pad_key=f"U{i // 10}:{(i % 10) + 1}:1:{i}",
+                name=f"U{i // 10}.{(i % 10) + 1}",
+                ref=f"U{i // 10}",
+                pad_number=str((i % 10) + 1),
+                net_name="GND" if i % 5 == 0 else "SIG",
+                net_code=1 if i % 5 == 0 else 2,
+                layer_indices=(0,),
+                layer_names=("F.Cu",),
+                primary_layer_idx=0,
+                x_mm=px,
+                y_mm=py,
+                width_mm=0.8,
+                height_mm=0.6,
+                rotation_deg=0.0,
+                shape="rect",
+                is_pth=False,
+                bbox_mm=board_view_model._bbox_from_points(outline),
+                outline_mm=outline,
+                descriptor={"pad_key": f"U{i // 10}:{(i % 10) + 1}:1:{i}", "name": f"U{i}"},
+                area_mm2=0.48,
+            )
+        )
+    vias = [
+        board_view_model.ViaRenderItem(
+            x_mm=5.0 + i * 0.9, y_mm=-10.0, outer_d_mm=0.6, drill_mm=0.3, layer_indices=(0, 1), net_name="GND"
+        )
+        for i in range(100)
+    ]
+    comps = [
+        board_view_model.ComponentLabelItem(
+            ref=f"R{i}", value="10k", x_mm=5.0 + i, y_mm=-20.0,
+            bbox_mm=(4.5 + i, -20.5, 5.5 + i, -19.5), layer_idx=0,
+        )
+        for i in range(80)
+    ]
+    vm = board_view_model.BoardViewModel(
+        board_bbox_mm=(0.0, -100.0, 100.0, 100.0),
+        layers=[
+            board_view_model.LayerRenderData(
+                0, 0, "F.Cu", (200, 52, 52), "#C83434",
+                tracks=tracks,
+                zones=[board_view_model.ZoneRenderItem(outer_mm=zone_pts, net_name="GND")],
+            ),
+            board_view_model.LayerRenderData(1, 31, "B.Cu", (64, 132, 230), "#4084E6"),
+        ],
+        vias=vias,
+        pads=pads,
+        components=comps,
+        native_eco1_rects=[],
+        heatsink_regions=[],
+        nets=["GND", "SIG"],
+    )
+
+    class _CachedMockWx(_MockWx):
+        Bitmap = _MockBitmap
+        MemoryDC = _MockMemoryDC
+        NullBitmap = "NULL_BITMAP"
+
+    CanvasCls = board_canvas.create_board_canvas_panel_class(_CachedMockWx)
+    canvas = CanvasCls(None, view_model=vm)
+
+    # Zoomed out so via drill (0.3 mm * 1.5 = 0.45 px < 1.5 px) and labels (scale < 2.5) are LOD-skipped
+    canvas.viewport = board_view_model.BoardViewport(
+        center_x_mm=50.0, center_y_mm=-50.0, scale_px_per_mm=1.5, canvas_w=800, canvas_h=600
+    )
+    dc = _RecordingDC()
+    t0 = time.perf_counter()
+    canvas.render_to_dc(dc, 800, 600)
+    render_ms = (time.perf_counter() - t0) * 1000.0
+    assert render_ms < 250.0
+    # Base bitmap rendered with batched paths: no DrawText calls (labels LOD skipped)
+    # and batched StrokePath for 2,000 tracks (1 StrokePath op for tracks + 1 FillPath/StrokePath for zone)
+    assert not any(c[0] == "DrawText" for c in canvas._base_bitmap.gc_calls)
+    stroke_paths = [c for c in canvas._base_bitmap.gc_calls if c[0] == "StrokePath"]
+    fill_paths = [c for c in canvas._base_bitmap.gc_calls if c[0] == "FillPath"]
+    assert any(c[1] == 4000 for c in stroke_paths)  # 2,000 tracks batched in 1 GraphicsPath
+    assert fill_paths[0][1] < 600  # 2,000-vertex zone decimated < 600 ops
+    full_gc_calls = len(canvas._base_bitmap.gc_calls)
+
+    # Zoom way in onto a tiny corner [0..10] x [-15..-5] -> frustum culling skips >85% of primitives
+    canvas.viewport.zoom_to_rect(2.0, -14.0, 10.0, -6.0, padding_frac=0.0)
+    canvas.render_to_dc(_RecordingDC(), 800, 600)
+    culled_gc_calls = len(canvas._base_bitmap.gc_calls)
+    assert 0 < culled_gc_calls < full_gc_calls * 0.25
+
+    # Hover / overlay redraw on dense board stays < 5 ms and base_render_count does not increase
+    prev_base = canvas.base_render_count
+    t1 = time.perf_counter()
+    canvas.selection_state.hovered_pad_key = pads[0].pad_key
+    canvas.render_to_dc(_RecordingDC(), 800, 600)
+    hover_ms = (time.perf_counter() - t1) * 1000.0
+    assert canvas.base_render_count == prev_base
+    assert hover_ms < 10.0

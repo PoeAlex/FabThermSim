@@ -29,6 +29,9 @@ from .board_view_model import (
     BoardViewport,
     PadHitItem,
     _bboxes_intersect,
+    _track_bbox,
+    decimate_screen_points,
+    project_and_decimate_points,
 )
 
 
@@ -176,12 +179,122 @@ def _make_brush(
         return wx.Brush(col)
 
 
+class _GdiResourceCache:
+    """Per-panel cache of ``wx.Colour``, ``wx.Pen``, ``wx.GraphicsPen``, ``wx.Brush``, and ``wx.Font``."""
+
+    def __init__(self, wx: Any) -> None:
+        self.wx = wx
+        self.colours: Dict[Tuple[int, int, int, int], Any] = {}
+        self.pens: Dict[Tuple[int, int, int, int, int, bool], Any] = {}
+        self.gc_pens: Dict[Tuple[int, int, int, int, float, bool], Any] = {}
+        self.brushes: Dict[Tuple[int, int, int, int], Any] = {}
+        self.fonts: Dict[Tuple[int, bool], Any] = {}
+
+    def get_colour(self, r: int, g: int, b: int, a: int = 255) -> Any:
+        key = (int(r), int(g), int(b), int(a))
+        col = self.colours.get(key)
+        if col is None:
+            col = _make_colour(self.wx, *key)
+            self.colours[key] = col
+        return col
+
+    def get_pen(
+        self, r: int, g: int, b: int, a: int = 255, width: float = 1.0, dashed: bool = False
+    ) -> Any:
+        w_int = max(1, int(round(width)))
+        key = (int(r), int(g), int(b), int(a), w_int, bool(dashed))
+        pen = self.pens.get(key)
+        if pen is None:
+            if not hasattr(self.wx, "Pen"):
+                return None
+            col = self.get_colour(r, g, b, a)
+            style = (
+                getattr(self.wx, "PENSTYLE_SHORT_DASH", 101)
+                if dashed
+                else getattr(self.wx, "PENSTYLE_SOLID", 100)
+            )
+            try:
+                pen = self.wx.Pen(col, w_int, style)
+            except TypeError:
+                pen = self.wx.Pen(col, w_int)
+            self.pens[key] = pen
+        return pen
+
+    def get_gc_pen(
+        self,
+        gc: Any,
+        r: int,
+        g: int,
+        b: int,
+        a: int = 255,
+        width: float = 1.0,
+        dashed: bool = False,
+    ) -> Any:
+        w_bucket = round(max(0.75, float(width)) * 4.0) * 0.25
+        key = (int(r), int(g), int(b), int(a), w_bucket, bool(dashed))
+        pen = self.gc_pens.get(key)
+        if pen is None:
+            gpi_cls = getattr(self.wx, "GraphicsPenInfo", None)
+            if gpi_cls is not None and hasattr(gc, "CreatePen"):
+                col = self.get_colour(r, g, b, a)
+                style = (
+                    getattr(self.wx, "PENSTYLE_SHORT_DASH", 101)
+                    if dashed
+                    else getattr(self.wx, "PENSTYLE_SOLID", 100)
+                )
+                pen_info = gpi_cls(col).Width(w_bucket).Style(style)
+                pen = gc.CreatePen(pen_info)
+                self.gc_pens[key] = pen
+            else:
+                pen = self.get_pen(r, g, b, a, w_bucket, dashed)
+        return pen
+
+    def get_brush(self, r: int, g: int, b: int, a: int = 255) -> Any:
+        key = (int(r), int(g), int(b), int(a))
+        brush = self.brushes.get(key)
+        if brush is None:
+            if not hasattr(self.wx, "Brush"):
+                return None
+            col = self.get_colour(r, g, b, a)
+            style = getattr(self.wx, "BRUSHSTYLE_SOLID", 100)
+            try:
+                brush = self.wx.Brush(col, style)
+            except TypeError:
+                brush = self.wx.Brush(col)
+            self.brushes[key] = brush
+        return brush
+
+    def get_font(self, point_size: int, bold: bool = False) -> Any:
+        key = (int(point_size), bool(bold))
+        font = self.fonts.get(key)
+        if font is None and hasattr(self.wx, "Font"):
+            try:
+                weight = (
+                    getattr(self.wx, "FONTWEIGHT_BOLD", 92)
+                    if bold
+                    else getattr(self.wx, "FONTWEIGHT_NORMAL", 90)
+                )
+                family = getattr(self.wx, "FONTFAMILY_SWISS", 74)
+                style = getattr(self.wx, "FONTSTYLE_NORMAL", 90)
+                font = self.wx.Font(int(point_size), family, style, weight)
+            except Exception:
+                font = None
+            self.fonts[key] = font
+        return font
+
+
 class _CanvasPainter:
     """Thin rendering adapter supporting both ``wx.GraphicsContext`` and plain ``wx.DC``."""
 
-    def __init__(self, wx: Any, dc: Any) -> None:
+    def __init__(
+        self,
+        wx: Any,
+        dc: Any,
+        cache: Optional[_GdiResourceCache] = None,
+    ) -> None:
         self.wx = wx
         self.dc = dc
+        self.cache = cache if cache is not None else _GdiResourceCache(wx)
         self.gc = None
         gc_cls = getattr(wx, "GraphicsContext", None)
         if gc_cls is not None and hasattr(gc_cls, "Create"):
@@ -189,10 +302,12 @@ class _CanvasPainter:
                 self.gc = gc_cls.Create(dc)
             except Exception:
                 self.gc = None
+        self._last_stroke_key: Optional[Any] = None
+        self._last_fill_key: Optional[Any] = None
 
     def clear(self, r: int, g: int, b: int) -> None:
         """Fill the entire canvas with a solid background color."""
-        brush = _make_brush(self.wx, r, g, b, 255)
+        brush = self.cache.get_brush(r, g, b, 255)
         if brush is not None and hasattr(self.dc, "SetBackground"):
             try:
                 self.dc.SetBackground(brush)
@@ -211,47 +326,60 @@ class _CanvasPainter:
         width: float = 1.0,
         dashed: bool = False,
     ) -> None:
-        """Apply pen and brush styles to the active graphics context or DC."""
+        """Apply cached pen and brush styles to the active graphics context or DC."""
         if self.gc is not None:
             if stroke is not None:
                 sr, sg, sb, sa = stroke
-                col = _make_colour(self.wx, sr, sg, sb, sa)
-                gpi_cls = getattr(self.wx, "GraphicsPenInfo", None)
-                if gpi_cls is not None and hasattr(self.gc, "CreatePen"):
-                    style = (
-                        getattr(self.wx, "PENSTYLE_SHORT_DASH", 101)
-                        if dashed
-                        else getattr(self.wx, "PENSTYLE_SOLID", 100)
-                    )
-                    pen_info = gpi_cls(col).Width(max(0.75, float(width))).Style(style)
-                    self.gc.SetPen(self.gc.CreatePen(pen_info))
-                else:
-                    self.gc.SetPen(_make_pen(self.wx, sr, sg, sb, sa, max(1, int(round(width))), dashed))
-            elif hasattr(self.wx, "TRANSPARENT_PEN"):
+                w_bucket = round(max(0.75, float(width)) * 4.0) * 0.25
+                s_key = (sr, sg, sb, sa, w_bucket, bool(dashed))
+                if s_key != self._last_stroke_key:
+                    self.gc.SetPen(self.cache.get_gc_pen(self.gc, sr, sg, sb, sa, w_bucket, dashed))
+                    self._last_stroke_key = s_key
+            elif self._last_stroke_key != "NONE" and hasattr(self.wx, "TRANSPARENT_PEN"):
                 self.gc.SetPen(self.wx.TRANSPARENT_PEN)
+                self._last_stroke_key = "NONE"
 
             if fill is not None:
-                fr, fg, fb, fa = fill
-                self.gc.SetBrush(_make_brush(self.wx, fr, fg, fb, fa, transparent=False))
-            elif hasattr(self.wx, "TRANSPARENT_BRUSH"):
+                if fill != self._last_fill_key:
+                    fr, fg, fb, fa = fill
+                    self.gc.SetBrush(self.cache.get_brush(fr, fg, fb, fa))
+                    self._last_fill_key = fill
+            elif self._last_fill_key != "NONE" and hasattr(self.wx, "TRANSPARENT_BRUSH"):
                 self.gc.SetBrush(self.wx.TRANSPARENT_BRUSH)
+                self._last_fill_key = "NONE"
             return
 
         if stroke is not None:
             sr, sg, sb, sa = stroke
-            pen = _make_pen(self.wx, sr, sg, sb, sa, max(1, int(round(width))), dashed)
-            if pen is not None and hasattr(self.dc, "SetPen"):
-                self.dc.SetPen(pen)
-        elif hasattr(self.wx, "TRANSPARENT_PEN") and hasattr(self.dc, "SetPen"):
+            w_int = max(1, int(round(width)))
+            s_key = (sr, sg, sb, sa, w_int, bool(dashed))
+            if s_key != self._last_stroke_key:
+                pen = self.cache.get_pen(sr, sg, sb, sa, w_int, dashed)
+                if pen is not None and hasattr(self.dc, "SetPen"):
+                    self.dc.SetPen(pen)
+                self._last_stroke_key = s_key
+        elif (
+            self._last_stroke_key != "NONE"
+            and hasattr(self.wx, "TRANSPARENT_PEN")
+            and hasattr(self.dc, "SetPen")
+        ):
             self.dc.SetPen(self.wx.TRANSPARENT_PEN)
+            self._last_stroke_key = "NONE"
 
         if fill is not None:
-            fr, fg, fb, fa = fill
-            brush = _make_brush(self.wx, fr, fg, fb, fa, transparent=False)
-            if brush is not None and hasattr(self.dc, "SetBrush"):
-                self.dc.SetBrush(brush)
-        elif hasattr(self.wx, "TRANSPARENT_BRUSH") and hasattr(self.dc, "SetBrush"):
+            if fill != self._last_fill_key:
+                fr, fg, fb, fa = fill
+                brush = self.cache.get_brush(fr, fg, fb, fa)
+                if brush is not None and hasattr(self.dc, "SetBrush"):
+                    self.dc.SetBrush(brush)
+                self._last_fill_key = fill
+        elif (
+            self._last_fill_key != "NONE"
+            and hasattr(self.wx, "TRANSPARENT_BRUSH")
+            and hasattr(self.dc, "SetBrush")
+        ):
             self.dc.SetBrush(self.wx.TRANSPARENT_BRUSH)
+            self._last_fill_key = "NONE"
 
     def draw_rect(
         self,
@@ -290,6 +418,47 @@ class _CanvasPainter:
         elif hasattr(self.dc, "DrawLine"):
             self.dc.DrawLine(int(round(x0)), int(round(y0)), int(round(x1)), int(round(y1)))
 
+    def draw_line_batches(
+        self,
+        batches: Dict[Tuple[Tuple[int, int, int, int], float], List[Tuple[float, float, float, float]]],
+    ) -> None:
+        """Draw pre-bucketed line segments using a single batched path/list per style."""
+        if not batches:
+            return
+        if self.gc is not None:
+            for (stroke_rgba, width_px), segments in batches.items():
+                if not segments:
+                    continue
+                self._set_style(stroke=stroke_rgba, fill=None, width=width_px, dashed=False)
+                path = self.gc.CreatePath()
+                move = path.MoveToPoint
+                line = path.AddLineToPoint
+                for sx0, sy0, sx1, sy1 in segments:
+                    move(float(sx0), float(sy0))
+                    line(float(sx1), float(sy1))
+                self.gc.StrokePath(path)
+            return
+
+        has_line_list = hasattr(self.dc, "DrawLineList")
+        draw_line = getattr(self.dc, "DrawLine", None)
+        for (stroke_rgba, width_px), segments in batches.items():
+            if not segments:
+                continue
+            self._set_style(stroke=stroke_rgba, fill=None, width=width_px, dashed=False)
+            if has_line_list:
+                pen = self.cache.get_pen(*stroke_rgba, width_px, False)
+                int_segs = [
+                    (int(round(x0)), int(round(y0)), int(round(x1)), int(round(y1)))
+                    for x0, y0, x1, y1 in segments
+                ]
+                if pen is not None:
+                    self.dc.DrawLineList(int_segs, pen)
+                else:
+                    self.dc.DrawLineList(int_segs)
+            elif draw_line is not None:
+                for x0, y0, x1, y1 in segments:
+                    draw_line(int(round(x0)), int(round(y0)), int(round(x1)), int(round(y1)))
+
     def draw_polyline(
         self,
         pts: Sequence[Tuple[float, float]],
@@ -306,6 +475,41 @@ class _CanvasPainter:
             self.gc.StrokeLines([(float(x), float(y)) for x, y in pts])
         elif hasattr(self.dc, "DrawLines"):
             self.dc.DrawLines([(int(round(x)), int(round(y))) for x, y in pts])
+
+    def draw_polyline_batches(
+        self,
+        batches: Dict[Tuple[Tuple[int, int, int, int], float], List[List[Tuple[float, float]]]],
+    ) -> None:
+        """Draw open polylines grouped by ``(stroke_rgba, width_px)`` in batched paths."""
+        if not batches:
+            return
+        if self.gc is not None:
+            for (stroke_rgba, width_px), polys in batches.items():
+                if not polys:
+                    continue
+                self._set_style(stroke=stroke_rgba, fill=None, width=width_px, dashed=False)
+                path = self.gc.CreatePath()
+                move = path.MoveToPoint
+                line = path.AddLineToPoint
+                for pts in polys:
+                    if len(pts) < 2:
+                        continue
+                    move(float(pts[0][0]), float(pts[0][1]))
+                    for px, py in pts[1:]:
+                        line(float(px), float(py))
+                self.gc.StrokePath(path)
+            return
+
+        draw_lines = getattr(self.dc, "DrawLines", None)
+        if draw_lines is None:
+            return
+        for (stroke_rgba, width_px), polys in batches.items():
+            if not polys:
+                continue
+            self._set_style(stroke=stroke_rgba, fill=None, width=width_px, dashed=False)
+            for pts in polys:
+                if len(pts) >= 2:
+                    draw_lines([(int(round(x)), int(round(y))) for x, y in pts])
 
     def draw_circle(
         self,
@@ -341,17 +545,20 @@ class _CanvasPainter:
         self._set_style(stroke=stroke, fill=fill, width=width, dashed=dashed)
         if self.gc is not None:
             path = self.gc.CreatePath()
-            path.MoveToPoint(float(outer_pts[0][0]), float(outer_pts[0][1]))
+            move = path.MoveToPoint
+            line = path.AddLineToPoint
+            close = path.CloseSubpath
+            move(float(outer_pts[0][0]), float(outer_pts[0][1]))
             for px, py in outer_pts[1:]:
-                path.AddLineToPoint(float(px), float(py))
-            path.CloseSubpath()
+                line(float(px), float(py))
+            close()
             for hole in holes_pts:
                 if len(hole) < 3:
                     continue
-                path.MoveToPoint(float(hole[0][0]), float(hole[0][1]))
+                move(float(hole[0][0]), float(hole[0][1]))
                 for hx, hy in hole[1:]:
-                    path.AddLineToPoint(float(hx), float(hy))
-                path.CloseSubpath()
+                    line(float(hx), float(hy))
+                close()
             if fill is not None:
                 odd_even = getattr(self.wx, "ODDEVEN_RULE", 1)
                 self.gc.FillPath(path, odd_even)
@@ -377,20 +584,8 @@ class _CanvasPainter:
         if not text:
             return
         r, g, b, a = colour
-        col = _make_colour(self.wx, r, g, b, a)
-        font = None
-        if hasattr(self.wx, "Font"):
-            try:
-                weight = (
-                    getattr(self.wx, "FONTWEIGHT_BOLD", 92)
-                    if bold
-                    else getattr(self.wx, "FONTWEIGHT_NORMAL", 90)
-                )
-                family = getattr(self.wx, "FONTFAMILY_SWISS", 74)
-                style = getattr(self.wx, "FONTSTYLE_NORMAL", 90)
-                font = self.wx.Font(int(point_size), family, style, weight)
-            except Exception:
-                font = None
+        col = self.cache.get_colour(r, g, b, a)
+        font = self.cache.get_font(point_size, bold=bold)
 
         if self.gc is not None:
             if font is not None:
@@ -464,14 +659,47 @@ def create_board_canvas_panel_class(wx: Any) -> type:
             self._needs_fit = view_model is not None
             self._panning = False
             self._pan_last_px: Tuple[float, float] = (0.0, 0.0)
+            self._pan_force_rebuild = False
+            self._zoom_preview_active = False
             self._left_dragging = False
             self._left_down_px: Tuple[float, float] = (0.0, 0.0)
             self._left_drag_cur_px: Tuple[float, float] = (0.0, 0.0)
             self._last_cursor_mm: Tuple[float, float] = (0.0, 0.0)
 
+            self._gdi_cache = _GdiResourceCache(wx)
+            self._base_bitmap: Optional[Any] = None
+            self._base_cache_key: Optional[Tuple[Any, ...]] = None
+            self._base_bitmap_vp: Optional[Tuple[float, float, float, int, int]] = None
+            self._base_render_count: int = 0
+            self._overlay_render_count: int = 0
+
+            self._pan_timer: Optional[Any] = None
+            self._zoom_timer: Optional[Any] = None
+            timer_cls = getattr(wx, "Timer", None)
+            evt_timer = getattr(wx, "EVT_TIMER", None)
+            if timer_cls is not None and evt_timer is not None:
+                try:
+                    self._pan_timer = timer_cls(self)
+                    self._zoom_timer = timer_cls(self)
+                    self.Bind(evt_timer, self._on_pan_timer, self._pan_timer)
+                    self.Bind(evt_timer, self._on_zoom_timer, self._zoom_timer)
+                except Exception:
+                    self._pan_timer = None
+                    self._zoom_timer = None
+
             self._bind_events()
             if self.view_model is not None:
                 self.fit_board()
+
+        @property
+        def base_render_count(self) -> int:
+            """Number of full base-layer renders executed."""
+            return self._base_render_count
+
+        @property
+        def overlay_render_count(self) -> int:
+            """Number of dynamic overlay renders executed."""
+            return self._overlay_render_count
 
         def _bind_events(self) -> None:
             """Bind paint, resize, mouse, and keyboard handlers safely."""
@@ -521,6 +749,11 @@ def create_board_canvas_panel_class(wx: Any) -> type:
                 except Exception:
                     pass
 
+        def _invalidate_base_cache(self) -> None:
+            """Invalidate the cached offscreen base bitmap."""
+            self._base_cache_key = None
+            self._zoom_preview_active = False
+
         def set_view_model(
             self,
             view_model: Optional[BoardViewModel],
@@ -529,6 +762,7 @@ def create_board_canvas_panel_class(wx: Any) -> type:
         ) -> None:
             """Attach a new :class:`BoardViewModel` and optionally fit the viewport."""
             self.view_model = view_model
+            self._invalidate_base_cache()
             if selection_state is not None:
                 self.selection_state = selection_state
             elif view_model is not None:
@@ -626,10 +860,31 @@ def create_board_canvas_panel_class(wx: Any) -> type:
             factor = 1.18 if rot > 0.0 else (1.0 / 1.18)
             self.viewport.zoom_at(px, py, factor)
             self._needs_fit = False
+            cw, ch = self.viewport.canvas_w, self.viewport.canvas_h
+            if (
+                self._supports_bitmap_cache()
+                and self._base_bitmap is not None
+                and self._zoom_timer is not None
+                and self._can_reuse_bitmap_for_zoom(cw, ch)
+            ):
+                self._zoom_preview_active = True
+                try:
+                    self._zoom_timer.StartOnce(50)
+                except Exception:
+                    self._zoom_preview_active = False
+            else:
+                self._zoom_preview_active = False
+            self._safe_refresh()
+
+        def _on_zoom_timer(self, event: Any) -> None:
+            _ = event
+            self._zoom_preview_active = False
             self._safe_refresh()
 
         def _on_pan_down(self, event: Any) -> None:
             self._panning = True
+            self._pan_force_rebuild = False
+            self._zoom_preview_active = False
             self._pan_last_px = _get_event_pos(event)
             if hasattr(self, "CaptureMouse"):
                 try:
@@ -640,8 +895,21 @@ def create_board_canvas_panel_class(wx: Any) -> type:
 
         def _on_pan_up(self, event: Any) -> None:
             _ = event
+            if self._pan_timer is not None:
+                try:
+                    self._pan_timer.Stop()
+                except Exception:
+                    pass
             self._panning = False
+            self._pan_force_rebuild = False
             self._safe_release_mouse()
+            self._safe_refresh()
+
+        def _on_pan_timer(self, event: Any) -> None:
+            _ = event
+            if self._panning:
+                self._pan_force_rebuild = True
+                self._safe_refresh()
 
         def _on_left_down(self, event: Any) -> None:
             if hasattr(self, "SetFocus"):
@@ -689,6 +957,7 @@ def create_board_canvas_panel_class(wx: Any) -> type:
                     )
                     if rect is not None:
                         self.view_model.heatsink_regions.append(dict(rect))
+                        self.view_model.heatsink_version += 1
                         self.selection_state.selected_heatsink_idx = (
                             len(self.view_model.heatsink_regions) - 1
                         )
@@ -741,9 +1010,19 @@ def create_board_canvas_panel_class(wx: Any) -> type:
             px, py = _get_event_pos(event)
             if self._panning:
                 lx, ly = self._pan_last_px
-                self.viewport.pan_by_px(px - lx, py - ly)
+                dx = px - lx
+                dy = py - ly
+                if dx == 0.0 and dy == 0.0:
+                    return
+                self.viewport.pan_by_px(dx, dy)
                 self._pan_last_px = (px, py)
                 self._needs_fit = False
+                self._pan_force_rebuild = False
+                if self._pan_timer is not None:
+                    try:
+                        self._pan_timer.StartOnce(60)
+                    except Exception:
+                        pass
                 self._safe_refresh()
                 return
 
@@ -833,6 +1112,101 @@ def create_board_canvas_panel_class(wx: Any) -> type:
         # 2D PCB Rendering
         # --------------------------------------------------------------
 
+        def _supports_bitmap_cache(self) -> bool:
+            """Return ``True`` when real or mock ``wx.Bitmap`` + ``wx.MemoryDC`` exist."""
+            bmp_cls = getattr(wx, "Bitmap", None)
+            mdc_cls = getattr(wx, "MemoryDC", None)
+            null_bmp = getattr(wx, "NullBitmap", None)
+            return (
+                bmp_cls is not None
+                and mdc_cls is not None
+                and null_bmp is not None
+                and hasattr(mdc_cls, "SelectObject")
+            )
+
+        def _make_base_cache_key(self, cw: int, ch: int) -> Tuple[Any, ...]:
+            """Build cache key covering all static base-layer rendering inputs."""
+            vm = self.view_model
+            st = self.selection_state
+            if st._all_layers_implicit and not st._visible_layers and vm is not None:
+                vis_layers = frozenset(layer.index for layer in vm.layers)
+            else:
+                vis_layers = frozenset(st.visible_layers)
+            if vm is not None:
+                hs_sig = (
+                    vm.heatsink_version,
+                    len(vm.heatsink_regions),
+                    tuple(
+                        (
+                            float(r.get("x_mm", 0.0)),
+                            float(r.get("y_mm", 0.0)),
+                            float(r.get("width_mm", 0.0)),
+                            float(r.get("height_mm", 0.0)),
+                        )
+                        for r in vm.heatsink_regions
+                    ),
+                )
+                board_ver = (id(vm), vm.board_version)
+            else:
+                hs_sig = (0, 0, ())
+                board_ver = (0, 0)
+            return (
+                int(cw),
+                int(ch),
+                round(self.viewport.center_x_mm, 9),
+                round(self.viewport.center_y_mm, 9),
+                round(self.viewport.scale_px_per_mm, 9),
+                vis_layers,
+                bool(st.show_vias),
+                bool(st.show_labels),
+                bool(st.show_heatsink),
+                str(st.net_filter or ""),
+                hs_sig,
+                board_ver,
+            )
+
+        def _can_reuse_bitmap_for_pan(self, cw: int, ch: int) -> bool:
+            """Return ``True`` if ``_base_bitmap`` matches everything except pan center."""
+            if self._base_cache_key is None or self._base_bitmap_vp is None:
+                return False
+            cur_key = self._make_base_cache_key(cw, ch)
+            # Indices 2, 3 are center_x_mm, center_y_mm
+            return (
+                cur_key[0] == self._base_cache_key[0]
+                and cur_key[1] == self._base_cache_key[1]
+                and cur_key[4:] == self._base_cache_key[4:]
+            )
+
+        def _can_reuse_bitmap_for_zoom(self, cw: int, ch: int) -> bool:
+            """Return ``True`` if ``_base_bitmap`` matches everything except pan/zoom."""
+            if self._base_cache_key is None or self._base_bitmap_vp is None:
+                return False
+            cur_key = self._make_base_cache_key(cw, ch)
+            # Indices 2, 3, 4 are center_x_mm, center_y_mm, scale_px_per_mm
+            return (
+                cur_key[0] == self._base_cache_key[0]
+                and cur_key[1] == self._base_cache_key[1]
+                and cur_key[5:] == self._base_cache_key[5:]
+            )
+
+        def _rebuild_base_bitmap(self, cw: int, ch: int, cache_key: Tuple[Any, ...]) -> None:
+            """Render the static base layer into a fresh offscreen ``wx.Bitmap``."""
+            bmp = wx.Bitmap(max(1, int(cw)), max(1, int(ch)))
+            mem_dc = wx.MemoryDC(bmp)
+            try:
+                self._render_base_to_dc(mem_dc, cw, ch)
+            finally:
+                mem_dc.SelectObject(wx.NullBitmap)
+            self._base_bitmap = bmp
+            self._base_cache_key = cache_key
+            self._base_bitmap_vp = (
+                self.viewport.center_x_mm,
+                self.viewport.center_y_mm,
+                self.viewport.scale_px_per_mm,
+                int(cw),
+                int(ch),
+            )
+
         def _on_paint(self, event: Any) -> None:
             _ = event
             dc_cls = (
@@ -858,11 +1232,82 @@ def create_board_canvas_panel_class(wx: Any) -> type:
             width: Optional[int] = None,
             height: Optional[int] = None,
         ) -> None:
-            """Render the full 2D PCB scene onto ``dc``."""
+            """Render the 2D PCB scene onto ``dc`` using cached base bitmap + dynamic overlay."""
+            if width is not None and height is not None:
+                self.viewport.set_canvas_size(int(width), int(height))
+            cw = self.viewport.canvas_w
+            ch = self.viewport.canvas_h
+
+            if self._supports_bitmap_cache():
+                # Fast-path 1: instant pan preview by shifting cached base bitmap
+                if (
+                    self._panning
+                    and not self._pan_force_rebuild
+                    and self._base_bitmap is not None
+                    and self._can_reuse_bitmap_for_pan(cw, ch)
+                ):
+                    cx0, cy0, scale0, _, _ = self._base_bitmap_vp  # type: ignore[misc]
+                    pan_dx_px = int(round((cx0 - self.viewport.center_x_mm) * scale0))
+                    pan_dy_px = int(round((cy0 - self.viewport.center_y_mm) * scale0))
+                    clear_painter = _CanvasPainter(wx, dc, self._gdi_cache)
+                    clear_painter.clear(20, 25, 32)
+                    clear_painter.gc = None
+                    del clear_painter
+                    dc.DrawBitmap(self._base_bitmap, pan_dx_px, pan_dy_px, False)
+                    self._render_overlay_to_dc(dc, cw, ch)
+                    return
+
+                # Fast-path 2: responsive wheel-zoom preview by scaling cached base bitmap
+                if (
+                    self._zoom_preview_active
+                    and self._base_bitmap is not None
+                    and self._can_reuse_bitmap_for_zoom(cw, ch)
+                ):
+                    cx0, cy0, scale0, _, _ = self._base_bitmap_vp  # type: ignore[misc]
+                    ratio = self.viewport.scale_px_per_mm / max(1e-9, scale0)
+                    if 0.2 <= ratio <= 5.0:
+                        painter = _CanvasPainter(wx, dc, self._gdi_cache)
+                        painter.clear(20, 25, 32)
+                        if painter.gc is not None and hasattr(painter.gc, "DrawBitmap"):
+                            wx0 = cx0 - 0.5 * cw / scale0
+                            wy0 = cy0 - 0.5 * ch / scale0
+                            sx0, sy0 = self.viewport.world_to_screen(wx0, wy0)
+                            painter.gc.DrawBitmap(
+                                self._base_bitmap,
+                                float(sx0),
+                                float(sy0),
+                                float(cw) * ratio,
+                                float(ch) * ratio,
+                            )
+                            self._render_overlay_to_dc(dc, cw, ch, painter=painter)
+                            return
+                        painter.gc = None
+                        del painter
+
+                cache_key = self._make_base_cache_key(cw, ch)
+                if self._base_bitmap is None or self._base_cache_key != cache_key:
+                    self._rebuild_base_bitmap(cw, ch, cache_key)
+                self._pan_force_rebuild = False
+                dc.DrawBitmap(self._base_bitmap, 0, 0, False)
+                self._render_overlay_to_dc(dc, cw, ch)
+                return
+
+            # Graceful fallback when running with mock wx lacking Bitmap/MemoryDC
+            self._render_base_to_dc(dc, cw, ch)
+            self._render_overlay_to_dc(dc, cw, ch)
+
+        def _render_base_to_dc(
+            self,
+            dc: Any,
+            width: Optional[int] = None,
+            height: Optional[int] = None,
+        ) -> None:
+            """Pass 1: Render static board geometry (copper, vias, normal pads, labels, heatsinks)."""
             if width is not None and height is not None:
                 self.viewport.set_canvas_size(int(width), int(height))
 
-            painter = _CanvasPainter(wx, dc)
+            self._base_render_count += 1
+            painter = _CanvasPainter(wx, dc, self._gdi_cache)
             painter.clear(20, 25, 32)
             painter.draw_rect(
                 0, 0, self.viewport.canvas_w, self.viewport.canvas_h,
@@ -879,35 +1324,69 @@ def create_board_canvas_panel_class(wx: Any) -> type:
                     point_size=11,
                     center=True,
                 )
+                painter.gc = None
                 return
 
             vis_bounds = self.viewport.visible_world_bounds()
-            hl_net = self.selection_state.effective_highlight_net(vm)
-            selected_keys = set(self.selection_state.selected_pad_keys)
-
             self._draw_board_outline(painter, vm)
-            self._draw_copper_layers(painter, vm, vis_bounds, hl_net)
-            self._draw_pads(painter, vm, vis_bounds, hl_net, selected_keys)
+            self._draw_copper_layers(painter, vm, vis_bounds)
+            self._draw_base_pads(painter, vm, vis_bounds)
             if self.selection_state.show_vias:
-                self._draw_vias(painter, vm, vis_bounds, hl_net)
+                self._draw_vias(painter, vm, vis_bounds)
             if self.selection_state.show_labels and self.viewport.scale_px_per_mm >= 2.5:
                 self._draw_component_labels(painter, vm, vis_bounds)
             if self.selection_state.show_heatsink:
-                self._draw_heatsinks(painter, vm)
+                self._draw_heatsinks(painter, vm, vis_bounds)
+            painter.gc = None
+
+        def _render_overlay_to_dc(
+            self,
+            dc: Any,
+            width: Optional[int] = None,
+            height: Optional[int] = None,
+            *,
+            painter: Optional[_CanvasPainter] = None,
+        ) -> None:
+            """Pass 2: Render dynamic overlays (net/selection/hover pad highlights, active drag)."""
+            if width is not None and height is not None:
+                self.viewport.set_canvas_size(int(width), int(height))
+
+            self._overlay_render_count += 1
+            if painter is None:
+                painter = _CanvasPainter(wx, dc, self._gdi_cache)
+
+            vm = self.view_model
+            if vm is not None:
+                vis_bounds = self.viewport.visible_world_bounds()
+                self._draw_overlay_pads(painter, vm, vis_bounds)
+                self._draw_overlay_heatsink_selection(painter, vm)
             self._draw_active_drag(painter)
+            painter.gc = None
 
         def _world_poly_to_screen(
             self, pts_mm: Sequence[Tuple[float, float]]
         ) -> List[Tuple[float, float]]:
             """Transform a sequence of world mm points to screen pixel tuples."""
-            w2s = self.viewport.world_to_screen
-            return [w2s(x, y) for x, y in pts_mm]
+            scale = self.viewport.scale_px_per_mm
+            cx_mm = self.viewport.center_x_mm
+            cy_mm = self.viewport.center_y_mm
+            half_w = 0.5 * float(self.viewport.canvas_w)
+            half_h = 0.5 * float(self.viewport.canvas_h)
+            return [
+                ((x - cx_mm) * scale + half_w, (y - cy_mm) * scale + half_h)
+                for x, y in pts_mm
+            ]
 
         def _draw_board_outline(self, painter: _CanvasPainter, vm: BoardViewModel) -> None:
             """Draw the board substrate fill and crisp outline."""
             if vm.board_outline_mm and len(vm.board_outline_mm) >= 3:
-                outer = self._world_poly_to_screen(vm.board_outline_mm)
-                holes = [self._world_poly_to_screen(h) for h in vm.board_outline_holes_mm]
+                outer = self.viewport.project_poly_decimated(
+                    vm.board_outline_mm, min_dist_px=1.5, closed=True
+                )
+                holes = [
+                    self.viewport.project_poly_decimated(h, min_dist_px=1.5, closed=True)
+                    for h in vm.board_outline_holes_mm
+                ]
                 painter.draw_polygon_with_holes(
                     outer,
                     holes,
@@ -936,26 +1415,41 @@ def create_board_canvas_panel_class(wx: Any) -> type:
             painter: _CanvasPainter,
             vm: BoardViewModel,
             vis_bounds: Tuple[float, float, float, float],
-            hl_net: str,
         ) -> None:
-            """Draw zones, tracks, and arcs from bottom-most to top-most visible layer."""
+            """Draw zones, batched tracks, and batched arcs from bottom-most to top-most visible layer."""
             scale = self.viewport.scale_px_per_mm
-            w2s = self.viewport.world_to_screen
+            cx_mm = self.viewport.center_x_mm
+            cy_mm = self.viewport.center_y_mm
+            half_w = 0.5 * float(self.viewport.canvas_w)
+            half_h = 0.5 * float(self.viewport.canvas_h)
+            vx0, vy0, vx1, vy1 = vis_bounds
+            net_filter = self.selection_state.net_filter
+            active_filter = bool(net_filter and net_filter != "(no net)")
 
             for layer in reversed(vm.layers):
                 if not self.selection_state.is_layer_visible(layer.index):
                     continue
                 r, g, b = layer.color_rgb
 
-                # Zones
+                # Zones (frustum-culled + screen-space polygon decimation)
                 for zone in layer.zones:
-                    if not _bboxes_intersect(zone.bbox_mm, vis_bounds):
+                    zb0, zb1, zb2, zb3 = zone.bbox_mm
+                    if zb2 < vx0 or zb0 > vx1 or zb3 < vy0 or zb1 > vy1:
                         continue
-                    is_hl = bool(hl_net and zone.net_name == hl_net)
-                    alpha_fill = 125 if is_hl else (28 if hl_net else 62)
-                    alpha_edge = 225 if is_hl else (70 if hl_net else 135)
-                    outer_px = self._world_poly_to_screen(zone.outer_mm)
-                    holes_px = [self._world_poly_to_screen(h) for h in zone.holes_mm]
+                    is_hl = active_filter and zone.net_name == net_filter
+                    alpha_fill = 110 if is_hl else (28 if active_filter else 62)
+                    alpha_edge = 215 if is_hl else (70 if active_filter else 135)
+                    outer_px = project_and_decimate_points(
+                        zone.outer_mm, cx_mm, cy_mm, scale, half_w, half_h,
+                        min_dist_px=1.5, closed=True,
+                    )
+                    holes_px = [
+                        project_and_decimate_points(
+                            h, cx_mm, cy_mm, scale, half_w, half_h,
+                            min_dist_px=1.5, closed=True,
+                        )
+                        for h in zone.holes_mm
+                    ]
                     painter.draw_polygon_with_holes(
                         outer_px,
                         holes_px,
@@ -964,110 +1458,228 @@ def create_board_canvas_panel_class(wx: Any) -> type:
                         width=1.5 if is_hl else 0.9,
                     )
 
-                # Tracks
-                for x0, y0, x1, y1, w_mm, tnet in layer.tracks:
-                    hw = 0.5 * w_mm
-                    tb = (min(x0, x1) - hw, min(y0, y1) - hw, max(x0, x1) + hw, max(y0, y1) + hw)
-                    if not _bboxes_intersect(tb, vis_bounds):
+                # Tracks (frustum-culled via precomputed track_bboxes + batched by width/color)
+                track_batches: Dict[
+                    Tuple[Tuple[int, int, int, int], float], List[Tuple[float, float, float, float]]
+                ] = {}
+                tracks = layer.tracks
+                t_bboxes = layer.track_bboxes
+                has_bboxes = len(t_bboxes) == len(tracks)
+                for idx, track in enumerate(tracks):
+                    x0, y0, x1, y1, w_mm, tnet = track
+                    if has_bboxes:
+                        tb0, tb1, tb2, tb3 = t_bboxes[idx]
+                    else:
+                        tb0, tb1, tb2, tb3 = _track_bbox(x0, y0, x1, y1, w_mm)
+                    if tb2 < vx0 or tb0 > vx1 or tb3 < vy0 or tb1 > vy1:
                         continue
-                    is_hl = bool(hl_net and tnet == hl_net)
-                    alpha = 245 if is_hl else (68 if hl_net else 190)
+                    is_hl = active_filter and tnet == net_filter
+                    alpha = 235 if is_hl else (68 if active_filter else 190)
                     stroke_rgb = (
                         min(255, r + 55),
                         min(255, g + 55),
                         min(255, b + 55),
                         alpha,
                     ) if is_hl else (r, g, b, alpha)
-                    sx0, sy0 = w2s(x0, y0)
-                    sx1, sy1 = w2s(x1, y1)
-                    px_w = max(1.0, w_mm * scale) + (1.0 if is_hl else 0.0)
-                    painter.draw_line(sx0, sy0, sx1, sy1, stroke=stroke_rgb, width=px_w)
+                    w_bucket = round((max(1.0, w_mm * scale) + (1.0 if is_hl else 0.0)) * 2.0) * 0.5
+                    b_key = (stroke_rgb, w_bucket)
+                    bucket = track_batches.get(b_key)
+                    sx0 = (x0 - cx_mm) * scale + half_w
+                    sy0 = (y0 - cy_mm) * scale + half_h
+                    sx1 = (x1 - cx_mm) * scale + half_w
+                    sy1 = (y1 - cy_mm) * scale + half_h
+                    if bucket is None:
+                        track_batches[b_key] = [(sx0, sy0, sx1, sy1)]
+                    else:
+                        bucket.append((sx0, sy0, sx1, sy1))
+                painter.draw_line_batches(track_batches)
 
-                # Arcs
+                # Arcs (frustum-culled + decimated + batched)
+                arc_batches: Dict[
+                    Tuple[Tuple[int, int, int, int], float], List[List[Tuple[float, float]]]
+                ] = {}
                 for arc in layer.arcs:
-                    if not _bboxes_intersect(arc.bbox_mm, vis_bounds):
+                    ab0, ab1, ab2, ab3 = arc.bbox_mm
+                    if ab2 < vx0 or ab0 > vx1 or ab3 < vy0 or ab1 > vy1:
                         continue
-                    is_hl = bool(hl_net and arc.net_name == hl_net)
-                    alpha = 245 if is_hl else (68 if hl_net else 190)
-                    pts_px = self._world_poly_to_screen(arc.points_mm)
-                    px_w = max(1.0, arc.width_mm * scale) + (1.0 if is_hl else 0.0)
-                    painter.draw_polyline(pts_px, stroke=(r, g, b, alpha), width=px_w)
+                    is_hl = active_filter and arc.net_name == net_filter
+                    alpha = 235 if is_hl else (68 if active_filter else 190)
+                    pts_px = project_and_decimate_points(
+                        arc.points_mm, cx_mm, cy_mm, scale, half_w, half_h,
+                        min_dist_px=1.5, closed=False,
+                    )
+                    w_bucket = round((max(1.0, arc.width_mm * scale) + (1.0 if is_hl else 0.0)) * 2.0) * 0.5
+                    b_key = ((r, g, b, alpha), w_bucket)
+                    bucket_a = arc_batches.get(b_key)
+                    if bucket_a is None:
+                        arc_batches[b_key] = [pts_px]
+                    else:
+                        bucket_a.append(pts_px)
+                painter.draw_polyline_batches(arc_batches)
 
-        def _draw_pads(
+        def _pad_base_rgb(
+            self, pad: PadHitItem, vm: BoardViewModel, vis_layers: List[int]
+        ) -> Tuple[int, int, int]:
+            """Resolve base RGB color for ``pad``."""
+            if pad.is_pth and len(pad.layer_indices) > 1:
+                return (212, 175, 55)
+            l_idx = (
+                pad.primary_layer_idx
+                if pad.primary_layer_idx in vis_layers
+                else vis_layers[0]
+            )
+            if 0 <= l_idx < len(vm.layers):
+                return vm.layers[l_idx].color_rgb
+            return (200, 160, 80)
+
+        def _draw_base_pads(
             self,
             painter: _CanvasPainter,
             vm: BoardViewModel,
             vis_bounds: Tuple[float, float, float, float],
-            hl_net: str,
-            selected_keys: set[str],
         ) -> None:
-            """Draw visible pads, drill holes, net outlines, selection halos, and hover rings."""
+            """Draw static base pads and drill holes (frustum-culled with LOD)."""
             scale = self.viewport.scale_px_per_mm
-            w2s = self.viewport.world_to_screen
-            hovered_key = self.selection_state.hovered_pad_key
+            cx_mm = self.viewport.center_x_mm
+            cy_mm = self.viewport.center_y_mm
+            half_w = 0.5 * float(self.viewport.canvas_w)
+            half_h = 0.5 * float(self.viewport.canvas_h)
+            vx0, vy0, vx1, vy1 = vis_bounds
+            has_filter = bool(self.selection_state.net_filter)
 
             for pad in vm.pads:
+                pb0, pb1, pb2, pb3 = pad.bbox_mm
+                if pb2 < vx0 or pb0 > vx1 or pb3 < vy0 or pb1 > vy1:
+                    continue
                 vis_layers = self.selection_state._pad_visible_layer_indices(pad)
                 if not vis_layers:
                     continue
-                if not _bboxes_intersect(pad.bbox_mm, vis_bounds):
-                    continue
 
-                matches_filter = self.selection_state._matches_net_filter(pad)
-                is_selected = pad.pad_key in selected_keys
-                is_hovered = pad.pad_key == hovered_key
-                is_net_hl = bool(hl_net and pad.net_name == hl_net)
-
-                if pad.is_pth and len(pad.layer_indices) > 1:
-                    r, g, b = (212, 175, 55)
-                else:
-                    l_idx = (
-                        pad.primary_layer_idx
-                        if pad.primary_layer_idx in vis_layers
-                        else vis_layers[0]
-                    )
-                    if 0 <= l_idx < len(vm.layers):
-                        r, g, b = vm.layers[l_idx].color_rgb
-                    else:
-                        r, g, b = (200, 160, 80)
-
-                if not matches_filter:
-                    alpha = 48
-                elif is_selected or is_hovered or is_net_hl or not hl_net:
-                    alpha = 230
-                else:
-                    alpha = 85
+                matches_filter = (not has_filter) or self.selection_state._matches_net_filter(pad)
+                r, g, b = self._pad_base_rgb(pad, vm, vis_layers)
+                alpha = 230 if matches_filter else 48
 
                 if len(pad.outline_mm) >= 3:
-                    outer_px = self._world_poly_to_screen(pad.outline_mm)
-                    holes_px = [self._world_poly_to_screen(h) for h in pad.holes_mm]
-                    stroke_col = (248, 250, 252, 235) if is_hovered else (
-                        (250, 204, 21, 255) if is_selected else (
-                            (56, 189, 248, 240) if is_net_hl else (r, g, b, min(255, alpha + 25))
-                        )
+                    outer_px = project_and_decimate_points(
+                        pad.outline_mm, cx_mm, cy_mm, scale, half_w, half_h,
+                        min_dist_px=1.5, closed=True,
                     )
-                    stroke_w = 2.4 if (is_selected or is_hovered) else (1.7 if is_net_hl else 0.9)
+                    holes_px = [
+                        project_and_decimate_points(
+                            h, cx_mm, cy_mm, scale, half_w, half_h,
+                            min_dist_px=1.5, closed=True,
+                        )
+                        for h in pad.holes_mm
+                    ]
                     painter.draw_polygon_with_holes(
                         outer_px,
                         holes_px,
-                        stroke=stroke_col,
+                        stroke=(r, g, b, min(255, alpha + 25)),
                         fill=(r, g, b, alpha),
-                        width=stroke_w,
+                        width=0.9,
                     )
                 else:
-                    cx_px, cy_px = w2s(pad.x_mm, pad.y_mm)
+                    cx_px = (pad.x_mm - cx_mm) * scale + half_w
+                    cy_px = (pad.y_mm - cy_mm) * scale + half_h
                     rad_px = max(2.0, 0.25 * (pad.width_mm + pad.height_mm) * scale)
                     painter.draw_circle(
                         cx_px,
                         cy_px,
                         rad_px,
-                        stroke=(250, 204, 21, 255) if is_selected else (r, g, b, 230),
+                        stroke=(r, g, b, 230),
                         fill=(r, g, b, alpha),
-                        width=2.2 if is_selected else 1.0,
+                        width=1.0,
                     )
 
-                if pad.drill_x_mm > 0.0:
-                    cx_px, cy_px = w2s(pad.x_mm, pad.y_mm)
+                if pad.drill_x_mm > 0.0 and pad.drill_x_mm * scale >= 1.5:
+                    cx_px = (pad.x_mm - cx_mm) * scale + half_w
+                    cy_px = (pad.y_mm - cy_mm) * scale + half_h
+                    drill_r_px = max(1.0, 0.5 * pad.drill_x_mm * scale)
+                    painter.draw_circle(cx_px, cy_px, drill_r_px, fill=(20, 25, 32, 255))
+
+        def _draw_overlay_pads(
+            self,
+            painter: _CanvasPainter,
+            vm: BoardViewModel,
+            vis_bounds: Tuple[float, float, float, float],
+        ) -> None:
+            """Draw highlighted same-net, selected, and hovered pads in the dynamic overlay."""
+            hl_net = self.selection_state.effective_highlight_net(vm)
+            selected_keys = set(self.selection_state.selected_pad_keys)
+            hovered_key = self.selection_state.hovered_pad_key
+            if not hl_net and not selected_keys and not hovered_key:
+                return
+
+            scale = self.viewport.scale_px_per_mm
+            cx_mm = self.viewport.center_x_mm
+            cy_mm = self.viewport.center_y_mm
+            half_w = 0.5 * float(self.viewport.canvas_w)
+            half_h = 0.5 * float(self.viewport.canvas_h)
+            vx0, vy0, vx1, vy1 = vis_bounds
+
+            candidates = vm.query_pads_in_bounds(vx0, vy0, vx1, vy1)
+            for pad in candidates:
+                is_selected = pad.pad_key in selected_keys
+                is_hovered = pad.pad_key == hovered_key
+                is_net_hl = bool(hl_net and pad.net_name == hl_net)
+                if not (is_selected or is_hovered or is_net_hl):
+                    continue
+                pb0, pb1, pb2, pb3 = pad.bbox_mm
+                if pb2 < vx0 or pb0 > vx1 or pb3 < vy0 or pb1 > vy1:
+                    continue
+                vis_layers = self.selection_state._pad_visible_layer_indices(pad)
+                if not vis_layers:
+                    continue
+
+                r, g, b = self._pad_base_rgb(pad, vm, vis_layers)
+                if is_hovered:
+                    stroke_col = (248, 250, 252, 245)
+                    fill_col = (r, g, b, 235)
+                    stroke_w = 2.5
+                elif is_selected:
+                    stroke_col = (250, 204, 21, 255)
+                    fill_col = (r, g, b, 235)
+                    stroke_w = 2.5
+                else:
+                    stroke_col = (56, 189, 248, 240)
+                    fill_col = (r, g, b, 230)
+                    stroke_w = 1.8
+
+                if len(pad.outline_mm) >= 3:
+                    outer_px = project_and_decimate_points(
+                        pad.outline_mm, cx_mm, cy_mm, scale, half_w, half_h,
+                        min_dist_px=1.5, closed=True,
+                    )
+                    holes_px = [
+                        project_and_decimate_points(
+                            h, cx_mm, cy_mm, scale, half_w, half_h,
+                            min_dist_px=1.5, closed=True,
+                        )
+                        for h in pad.holes_mm
+                    ]
+                    painter.draw_polygon_with_holes(
+                        outer_px,
+                        holes_px,
+                        stroke=stroke_col,
+                        fill=fill_col,
+                        width=stroke_w,
+                    )
+                else:
+                    cx_px = (pad.x_mm - cx_mm) * scale + half_w
+                    cy_px = (pad.y_mm - cy_mm) * scale + half_h
+                    rad_px = max(2.0, 0.25 * (pad.width_mm + pad.height_mm) * scale)
+                    painter.draw_circle(
+                        cx_px,
+                        cy_px,
+                        rad_px,
+                        stroke=stroke_col,
+                        fill=fill_col,
+                        width=stroke_w,
+                    )
+
+                if pad.drill_x_mm > 0.0 and pad.drill_x_mm * scale >= 1.5:
+                    cx_px = (pad.x_mm - cx_mm) * scale + half_w
+                    cy_px = (pad.y_mm - cy_mm) * scale + half_h
                     drill_r_px = max(1.0, 0.5 * pad.drill_x_mm * scale)
                     painter.draw_circle(cx_px, cy_px, drill_r_px, fill=(20, 25, 32, 255))
 
@@ -1076,34 +1688,35 @@ def create_board_canvas_panel_class(wx: Any) -> type:
             painter: _CanvasPainter,
             vm: BoardViewModel,
             vis_bounds: Tuple[float, float, float, float],
-            hl_net: str,
         ) -> None:
-            """Draw conductive vias with copper ring and dark drill center."""
+            """Draw conductive vias with copper ring and LOD-culled drill center."""
             scale = self.viewport.scale_px_per_mm
-            w2s = self.viewport.world_to_screen
+            cx_mm = self.viewport.center_x_mm
+            cy_mm = self.viewport.center_y_mm
+            half_w = 0.5 * float(self.viewport.canvas_w)
+            half_h = 0.5 * float(self.viewport.canvas_h)
             vx0, vy0, vx1, vy1 = vis_bounds
+            net_filter = self.selection_state.net_filter
+            active_filter = bool(net_filter and net_filter != "(no net)")
 
             for via in vm.vias:
+                vb0, vb1, vb2, vb3 = via.bbox_mm
+                if vb2 < vx0 or vb0 > vx1 or vb3 < vy0 or vb1 > vy1:
+                    continue
                 if via.layer_indices and not any(
                     self.selection_state.is_layer_visible(idx) for idx in via.layer_indices
                 ):
                     continue
-                outer_r_mm = 0.5 * via.outer_d_mm
-                if (
-                    via.x_mm + outer_r_mm < vx0
-                    or via.x_mm - outer_r_mm > vx1
-                    or via.y_mm + outer_r_mm < vy0
-                    or via.y_mm - outer_r_mm > vy1
-                ):
-                    continue
-                cx_px, cy_px = w2s(via.x_mm, via.y_mm)
-                outer_px = max(1.5, outer_r_mm * scale)
-                is_hl = bool(hl_net and via.net_name == hl_net)
+                cx_px = (via.x_mm - cx_mm) * scale + half_w
+                cy_px = (via.y_mm - cy_mm) * scale + half_h
+                outer_px = max(1.5, 0.5 * via.outer_d_mm * scale)
+                is_hl = active_filter and via.net_name == net_filter
                 ring_col = (56, 189, 248, 245) if is_hl else (203, 213, 225, 210)
                 painter.draw_circle(cx_px, cy_px, outer_px, fill=ring_col)
-                if via.drill_mm > 0.0 and outer_px >= 2.2:
-                    drill_px = max(0.8, 0.5 * via.drill_mm * scale)
-                    painter.draw_circle(cx_px, cy_px, min(outer_px * 0.75, drill_px), fill=(20, 25, 32, 255))
+                drill_d_px = via.drill_mm * scale
+                if via.drill_mm > 0.0 and drill_d_px >= 1.5 and outer_px >= 2.2:
+                    drill_px = min(outer_px * 0.75, 0.5 * drill_d_px)
+                    painter.draw_circle(cx_px, cy_px, drill_px, fill=(20, 25, 32, 255))
 
         def _draw_component_labels(
             self,
@@ -1111,16 +1724,41 @@ def create_board_canvas_panel_class(wx: Any) -> type:
             vm: BoardViewModel,
             vis_bounds: Tuple[float, float, float, float],
         ) -> None:
-            """Draw optional component reference designator labels."""
-            w2s = self.viewport.world_to_screen
+            """Draw optional component reference designator labels with density LOD."""
+            scale = self.viewport.scale_px_per_mm
+            cx_mm = self.viewport.center_x_mm
+            cy_mm = self.viewport.center_y_mm
+            half_w = 0.5 * float(self.viewport.canvas_w)
+            half_h = 0.5 * float(self.viewport.canvas_h)
+            vx0, vy0, vx1, vy1 = vis_bounds
+
+            visible_comps = []
             for comp in vm.components:
+                cb0, cb1, cb2, cb3 = comp.bbox_mm
+                if cb2 < vx0 or cb0 > vx1 or cb3 < vy0 or cb1 > vy1:
+                    continue
                 if not self.selection_state.is_layer_visible(comp.layer_idx):
                     continue
-                if not _bboxes_intersect(comp.bbox_mm, vis_bounds):
-                    continue
-                cx = 0.5 * (comp.bbox_mm[0] + comp.bbox_mm[2])
-                cy = 0.5 * (comp.bbox_mm[1] + comp.bbox_mm[3])
-                sx, sy = w2s(cx, cy)
+                visible_comps.append(comp)
+
+            if len(visible_comps) > 60:
+                filtered_comps = [
+                    c for c in visible_comps
+                    if max((c.bbox_mm[2] - c.bbox_mm[0]) * scale, (c.bbox_mm[3] - c.bbox_mm[1]) * scale) >= 14.0
+                ]
+                if filtered_comps:
+                    visible_comps = filtered_comps
+                if len(visible_comps) > 120:
+                    visible_comps.sort(
+                        key=lambda c: (c.bbox_mm[2] - c.bbox_mm[0]) * (c.bbox_mm[3] - c.bbox_mm[1]),
+                        reverse=True,
+                    )
+                    visible_comps = visible_comps[:120]
+
+            for comp in visible_comps:
+                cb0, cb1, cb2, cb3 = comp.bbox_mm
+                sx = (0.5 * (cb0 + cb2) - cx_mm) * scale + half_w
+                sy = (0.5 * (cb1 + cb3) - cy_mm) * scale + half_h
                 painter.draw_text(
                     comp.ref,
                     sx,
@@ -1131,12 +1769,29 @@ def create_board_canvas_panel_class(wx: Any) -> type:
                     center=True,
                 )
 
-        def _draw_heatsinks(self, painter: _CanvasPainter, vm: BoardViewModel) -> None:
+        def _draw_heatsinks(
+            self,
+            painter: _CanvasPainter,
+            vm: BoardViewModel,
+            vis_bounds: Tuple[float, float, float, float],
+        ) -> None:
             """Draw native ``Eco1`` and custom user heatsink boundary rectangles."""
-            w2s = self.viewport.world_to_screen
+            scale = self.viewport.scale_px_per_mm
+            cx_mm = self.viewport.center_x_mm
+            cy_mm = self.viewport.center_y_mm
+            half_w = 0.5 * float(self.viewport.canvas_w)
+            half_h = 0.5 * float(self.viewport.canvas_h)
+            vx0, vy0, vx1, vy1 = vis_bounds
+
             for eco in vm.native_eco1_rects:
+                eb0, eb1, eb2, eb3 = eco.bbox_mm
+                if eb2 < vx0 or eb0 > vx1 or eb3 < vy0 or eb1 > vy1:
+                    continue
                 if len(eco.outline_mm) >= 3:
-                    pts_px = self._world_poly_to_screen(eco.outline_mm)
+                    pts_px = project_and_decimate_points(
+                        eco.outline_mm, cx_mm, cy_mm, scale, half_w, half_h,
+                        min_dist_px=1.5, closed=True,
+                    )
                     painter.draw_polygon_with_holes(
                         pts_px,
                         stroke=(45, 212, 191, 220),
@@ -1150,16 +1805,17 @@ def create_board_canvas_panel_class(wx: Any) -> type:
                 y_mm = float(reg["y_mm"])
                 w_mm = float(reg["width_mm"])
                 h_mm = float(reg["height_mm"])
-                x0, y0 = w2s(x_mm, y_mm)
-                x1, y1 = w2s(x_mm + w_mm, y_mm + h_mm)
-                is_sel = idx == self.selection_state.selected_heatsink_idx
-                stroke_col = (250, 204, 21, 255) if is_sel else (52, 211, 153, 245)
-                fill_col = (16, 185, 129, 78)
+                if x_mm + w_mm < vx0 or x_mm > vx1 or y_mm + h_mm < vy0 or y_mm > vy1:
+                    continue
+                x0 = (x_mm - cx_mm) * scale + half_w
+                y0 = (y_mm - cy_mm) * scale + half_h
+                x1 = (x_mm + w_mm - cx_mm) * scale + half_w
+                y1 = (y_mm + h_mm - cy_mm) * scale + half_h
                 painter.draw_rect(
                     x0, y0, x1 - x0, y1 - y0,
-                    stroke=stroke_col,
-                    fill=fill_col,
-                    width=2.0 if is_sel else 1.5,
+                    stroke=(52, 211, 153, 245),
+                    fill=(16, 185, 129, 78),
+                    width=1.5,
                     dashed=True,
                 )
                 painter.draw_text(
@@ -1170,6 +1826,32 @@ def create_board_canvas_panel_class(wx: Any) -> type:
                     point_size=8,
                     bold=True,
                 )
+
+        def _draw_overlay_heatsink_selection(
+            self,
+            painter: _CanvasPainter,
+            vm: BoardViewModel,
+        ) -> None:
+            """Draw active heatsink selection highlight in the dynamic overlay."""
+            if not self.selection_state.show_heatsink:
+                return
+            idx = self.selection_state.selected_heatsink_idx
+            if idx is None or not (0 <= idx < len(vm.heatsink_regions)):
+                return
+            reg = vm.heatsink_regions[idx]
+            x_mm = float(reg["x_mm"])
+            y_mm = float(reg["y_mm"])
+            w_mm = float(reg["width_mm"])
+            h_mm = float(reg["height_mm"])
+            x0, y0 = self.viewport.world_to_screen(x_mm, y_mm)
+            x1, y1 = self.viewport.world_to_screen(x_mm + w_mm, y_mm + h_mm)
+            painter.draw_rect(
+                x0, y0, x1 - x0, y1 - y0,
+                stroke=(250, 204, 21, 255),
+                fill=None,
+                width=2.2,
+                dashed=True,
+            )
 
         def _draw_active_drag(self, painter: _CanvasPainter) -> None:
             """Draw live marquee selection box or heatsink rubber-band rectangle."""

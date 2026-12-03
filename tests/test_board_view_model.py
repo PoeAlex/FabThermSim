@@ -20,8 +20,17 @@ from fabthermsim.board_view_model import (
     BoardSelectionState,
     BoardViewModel,
     BoardViewport,
+    ComponentLabelItem,
+    Eco1RegionItem,
+    LayerRenderData,
+    PadHitItem,
+    ViaRenderItem,
+    ZoneRenderItem,
+    _bbox_from_points,
+    decimate_screen_points,
     default_layer_color,
     normalize_drag_rect,
+    project_and_decimate_points,
 )
 from fabthermsim.ipc2581 import parse_ipc2581_bytes
 from fixtures.ipc2581_samples import REV_C_MULTILAYER_XML
@@ -877,3 +886,195 @@ def test_default_layer_color_conventions():
     assert f_rgb[0] > 150 and f_hex.startswith("#")
     assert b_rgb[2] > 150 and b_hex.startswith("#")
     assert len(set(in_colors)) == 4
+
+
+def _brute_force_hit_test(
+    state: BoardSelectionState,
+    vm: BoardViewModel,
+    x_mm: float,
+    y_mm: float,
+    tolerance_mm: float = 0.25,
+    viewport: BoardViewport | None = None,
+    min_screen_px: float = 6.0,
+):
+    """Reference O(N) linear scan matching original hit_test_pad ranking."""
+    eff_tol = max(0.0, float(tolerance_mm))
+    if viewport is not None and viewport.scale_px_per_mm > 0.0 and min_screen_px > 0.0:
+        eff_tol = max(eff_tol, float(min_screen_px) / viewport.scale_px_per_mm)
+    best_key = None
+    best_pad = None
+    for pad in vm.pads:
+        if not state._matches_net_filter(pad):
+            continue
+        vis_layers = state._pad_visible_layer_indices(pad)
+        if not vis_layers:
+            continue
+        bx0, by0, bx1, by1 = pad.bbox_mm
+        if (
+            x_mm < bx0 - eff_tol
+            or x_mm > bx1 + eff_tol
+            or y_mm < by0 - eff_tol
+            or y_mm > by1 + eff_tol
+        ):
+            continue
+        dist = pad.distance_to_point(x_mm, y_mm)
+        if dist > eff_tol + 1e-9:
+            continue
+        is_halo = 0 if dist <= 1e-9 else 1
+        top_layer = min(vis_layers)
+        center_dist_sq = (x_mm - pad.x_mm) ** 2 + (y_mm - pad.y_mm) ** 2
+        rank = (
+            is_halo,
+            round(dist, 6) if is_halo else 0.0,
+            round(pad.area_mm2, 4),
+            top_layer,
+            center_dist_sq,
+            pad.pad_key,
+        )
+        if best_key is None or rank < best_key:
+            best_key = rank
+            best_pad = pad
+    return best_pad
+
+
+def test_spatial_grid_hit_test_matches_brute_force_and_is_fast():
+    """Verify spatial hash grid matches brute-force scan across rotated/large/zoomed-out pads."""
+    import random
+    import time
+
+    board, copper_ids, layer_names = _build_custom_hit_test_board()
+    vm = BoardViewModel.from_board(board, copper_ids, layer_names)
+    state = BoardSelectionState.from_view_model(vm)
+
+    rng = random.Random(42)
+    vp_far = BoardViewport(canvas_w=800, canvas_h=600, scale_px_per_mm=1.5)
+    for _ in range(120):
+        qx = rng.uniform(0.0, 100.0)
+        qy = rng.uniform(-80.0, 0.0)
+        for vp in (None, vp_far):
+            got = state.hit_test_pad(vm, qx, qy, tolerance_mm=0.25, viewport=vp)
+            exp = _brute_force_hit_test(state, vm, qx, qy, tolerance_mm=0.25, viewport=vp)
+            assert (got.pad_key if got else None) == (exp.pad_key if exp else None)
+
+    # Dense synthetic 1,000-pad board including rotated and large pads
+    dense_pads = []
+    for i in range(1000):
+        px = 5.0 + (i % 40) * 2.5
+        py = -5.0 - (i // 40) * 3.0
+        w = 8.0 if i == 500 else 1.1
+        h = 6.0 if i == 500 else 0.8
+        rot = 35.0 if (i % 7 == 0) else 0.0
+        hw, hh = 0.5 * w, 0.5 * h
+        rad = math.radians(rot)
+        ca, sa = math.cos(rad), math.sin(rad)
+        corners = tuple(
+            (px + ca * lx + sa * ly, py - sa * lx + ca * ly)
+            for lx, ly in ((-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh))
+        )
+        dense_pads.append(
+            PadHitItem(
+                pad_key=f"U{i // 10}:{(i % 10) + 1}:1:{i}",
+                name=f"U{i // 10}.{(i % 10) + 1}",
+                ref=f"U{i // 10}",
+                pad_number=str((i % 10) + 1),
+                net_name="GND" if i % 4 == 0 else f"N{i % 25}",
+                net_code=i % 25,
+                layer_indices=(0,),
+                layer_names=("F.Cu",),
+                primary_layer_idx=0,
+                x_mm=px,
+                y_mm=py,
+                width_mm=w,
+                height_mm=h,
+                rotation_deg=rot,
+                shape="rect",
+                is_pth=False,
+                bbox_mm=_bbox_from_points(corners),
+                outline_mm=corners,
+                descriptor={"pad_key": f"U{i // 10}:{(i % 10) + 1}:1:{i}", "name": f"U{i}"},
+                area_mm2=w * h,
+            )
+        )
+    dense_vm = BoardViewModel(
+        board_bbox_mm=(0.0, -90.0, 110.0, 90.0),
+        layers=[LayerRenderData(0, 0, "F.Cu", (200, 52, 52), "#C83434")],
+        vias=[],
+        pads=dense_pads,
+        components=[],
+        native_eco1_rects=[],
+        heatsink_regions=[],
+        nets=["GND"],
+    )
+    dense_state = BoardSelectionState.from_view_model(dense_vm)
+
+    # Parity check on 100 sample points (on-pad + off-pad + large pad + rotated pads)
+    for idx in range(0, 1000, 10):
+        p = dense_pads[idx]
+        for dx, dy in ((0.0, 0.0), (0.6, 0.4), (3.1, -2.2)):
+            got = dense_state.hit_test_pad(dense_vm, p.x_mm + dx, p.y_mm + dy, tolerance_mm=0.25)
+            exp = _brute_force_hit_test(dense_state, dense_vm, p.x_mm + dx, p.y_mm + dy, tolerance_mm=0.25)
+            assert (got.pad_key if got else None) == (exp.pad_key if exp else None)
+
+    # Micro-benchmark: spatial hit_test_pad average < 1 ms on 1,000 pads
+    vp_dense = BoardViewport(canvas_w=900, canvas_h=700, scale_px_per_mm=10.0)
+    t0 = time.perf_counter()
+    for idx in range(0, 1000, 5):
+        p = dense_pads[idx]
+        hit = dense_state.hit_test_pad(dense_vm, p.x_mm, p.y_mm, viewport=vp_dense)
+        assert hit is not None
+    avg_ms = ((time.perf_counter() - t0) * 1000.0) / 200.0
+    assert avg_ms < 1.0, f"Expected spatial hit_test_pad < 1 ms, got {avg_ms:.3f} ms"
+
+
+def test_polygon_decimation_and_precomputed_bboxes():
+    """Verify screen-space decimation and precomputed primitive bounding boxes."""
+    import time
+
+    # 2,000-vertex circle of radius 20 mm -> zoomed out at 2 px/mm (radius = 40 px, circumference ~ 251 px)
+    circle_mm = tuple(
+        (50.0 + 20.0 * math.cos(2.0 * math.pi * i / 2000), -30.0 + 20.0 * math.sin(2.0 * math.pi * i / 2000))
+        for i in range(2000)
+    )
+    vp = BoardViewport(center_x_mm=50.0, center_y_mm=-30.0, scale_px_per_mm=2.0, canvas_w=800, canvas_h=600)
+
+    t0 = time.perf_counter()
+    dec = vp.project_poly_decimated(circle_mm, min_dist_px=1.5, closed=True)
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    assert 80 <= len(dec) <= 220
+    assert dt_ms < 10.0
+
+    # Verify standalone decimate_screen_points matches project_and_decimate_points
+    raw_px = [vp.world_to_screen(x, y) for x, y in circle_mm]
+    dec2 = decimate_screen_points(raw_px, min_dist_px=1.5, closed=True)
+    assert len(dec) == len(dec2)
+    for (ax, ay), (bx, by) in zip(dec, dec2):
+        assert ax == pytest.approx(bx, abs=1e-9)
+        assert ay == pytest.approx(by, abs=1e-9)
+
+    # Tiny polygon (< 1.5 px across) must not collapse below 3 vertices
+    tiny = [(10.0, 10.0), (10.1, 10.0), (10.2, 10.1), (10.2, 10.2), (10.1, 10.2), (10.0, 10.1), (10.0, 10.05)]
+    dec_tiny = decimate_screen_points(tiny, min_dist_px=1.5, closed=True)
+    assert len(dec_tiny) >= 3
+
+    # Open polyline preserves exact start and end points
+    arc_px = [(0.0, 0.0), (0.3, 0.1), (0.6, 0.2), (5.0, 0.0), (5.2, 0.1), (10.0, 0.0)]
+    dec_open = decimate_screen_points(arc_px, min_dist_px=1.5, closed=False)
+    assert dec_open[0] == (0.0, 0.0)
+    assert dec_open[-1] == (10.0, 0.0)
+    assert len(dec_open) < len(arc_px)
+
+    # Precomputed bbox_mm on LayerRenderData.track_bboxes, ViaRenderItem, Eco1RegionItem
+    layer = LayerRenderData(
+        0, 0, "F.Cu", (200, 52, 52), "#C83434",
+        tracks=[(1.0, 2.0, 5.0, 6.0, 0.4, "VCC")],
+        zones=[ZoneRenderItem(outer_mm=circle_mm, net_name="GND")],
+    )
+    assert len(layer.track_bboxes) == 1
+    assert layer.track_bboxes[0] == pytest.approx((0.8, 1.8, 5.2, 6.2))
+    assert layer.zones[0].bbox_mm[0] == pytest.approx(30.0, abs=1e-3)
+
+    via = ViaRenderItem(x_mm=10.0, y_mm=-5.0, outer_d_mm=0.8, drill_mm=0.4, layer_indices=(0, 1), net_name="GND")
+    assert via.bbox_mm == pytest.approx((9.6, -5.4, 10.4, -4.6))
+
+    eco = Eco1RegionItem(x_mm=2.0, y_mm=-10.0, width_mm=8.0, height_mm=4.0)
+    assert eco.bbox_mm == pytest.approx((2.0, -10.0, 10.0, -6.0))
