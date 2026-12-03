@@ -5,11 +5,13 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import zipfile
 
-import pytest
+from fixtures.ipc2581_samples import REV_C_MULTILAYER_XML
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -34,7 +36,7 @@ def test_read_project_and_upstream_versions() -> None:
     assert "." in upstream_ver
 
 
-def test_build_release_zip_contents_and_checksum(tmp_path: Path) -> None:
+def test_build_release_zip_minimal_runtime_layout_and_checksum(tmp_path: Path) -> None:
     mod = _load_packager_module()
     summary = mod.build_release_zip(repo_root=REPO_ROOT, output_dir=tmp_path)
 
@@ -48,84 +50,175 @@ def test_build_release_zip_contents_and_checksum(tmp_path: Path) -> None:
     assert sha_path.is_file()
     assert sha_path.name == "SHA256SUMS.txt"
 
-    # Verify SHA256SUMS.txt matches actual file digest
     expected_sha = hashlib.sha256(zip_path.read_bytes()).hexdigest()
     assert summary["sha256"] == expected_sha
-    sha_line = sha_path.read_text(encoding="utf-8").strip()
-    assert sha_line == f"{expected_sha}  {zip_path.name}"
+    assert sha_path.read_text(encoding="utf-8").strip() == f"{expected_sha}  {zip_path.name}"
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         names = set(zf.namelist())
 
-        # All entries live under the single clean top-level folder
+        # Every entry must live under FabThermSim-v<version>/
         assert all(name.startswith(f"{top}/") for name in names)
 
-        # Required top-level & scripts
-        for rel in (
-            "pyproject.toml",
+        # Required clean runtime layout
+        expected_entries = [
             "README.md",
-            "UPSTREAM_SYNC.md",
             "LICENSE",
-            "RELEASE_METADATA.json",
-            "scripts/build_native.py",
-            "scripts/sync_upstream.py",
-            "scripts/build_release_zip.py",
-            "src/fabthermsim/__init__.py",
-            "src/fabthermsim/cli.py",
-            "src/fabthermsim/api.py",
-            "src/fabthermsim/upstream_bridge.py",
-            "src/fabthermsim/board_canvas.py",
-            "src/fabthermsim/board_view_model.py",
-            "upstream/KiCad_Thermal_Sim/__init__.py",
-            "upstream/KiCad_Thermal_Sim/headless_api.py",
-            "upstream/KiCad_Thermal_Sim/native_core.py",
-            "upstream/KiCad_Thermal_Sim/schema/job.schema.json",
-            "upstream/KiCad_Thermal_Sim/schema/summary.schema.json",
-            "upstream/KiCad_Thermal_Sim/native/CMakeLists.txt",
-            "upstream/KiCad_Thermal_Sim/native/thermalsim_core.cpp",
-            "upstream/KiCad_Thermal_Sim/LICENSE.txt",
-            "upstream/KiCad_Thermal_Sim/ThermalSim_icon.png",
-        ):
+            "requirements.txt",
+            "fabthermsim.py",
+            "fabthermsim/__init__.py",
+            "fabthermsim/__main__.py",
+            "fabthermsim/api.py",
+            "fabthermsim/board_adapter.py",
+            "fabthermsim/board_canvas.py",
+            "fabthermsim/board_view_model.py",
+            "fabthermsim/cli.py",
+            "fabthermsim/gui.py",
+            "fabthermsim/pcbnew_shim.py",
+            "fabthermsim/upstream_bridge.py",
+            "fabthermsim/ipc2581/__init__.py",
+            "fabthermsim/ipc2581/models.py",
+            "fabthermsim/ipc2581/parser.py",
+            "fabthermsim/ipc2581/primitives.py",
+            "fabthermsim/ipc2581/stackup.py",
+            "engine/KiCad_Thermal_Sim/__init__.py",
+            "engine/KiCad_Thermal_Sim/capabilities.py",
+            "engine/KiCad_Thermal_Sim/electrical_solver.py",
+            "engine/KiCad_Thermal_Sim/geometry_mapper.py",
+            "engine/KiCad_Thermal_Sim/gui_dialogs.py",
+            "engine/KiCad_Thermal_Sim/headless_api.py",
+            "engine/KiCad_Thermal_Sim/native_core.py",
+            "engine/KiCad_Thermal_Sim/pwl_parser.py",
+            "engine/KiCad_Thermal_Sim/simulation_core.py",
+            "engine/KiCad_Thermal_Sim/stackup_parser.py",
+            "engine/KiCad_Thermal_Sim/thermal_plugin.py",
+            "engine/KiCad_Thermal_Sim/thermal_report.py",
+            "engine/KiCad_Thermal_Sim/thermal_solver.py",
+            "engine/KiCad_Thermal_Sim/visualization.py",
+            "engine/KiCad_Thermal_Sim/workflow.py",
+            "engine/KiCad_Thermal_Sim/LICENSE.txt",
+            "engine/KiCad_Thermal_Sim/ThermalSim_icon.png",
+        ]
+        for rel in expected_entries:
             assert f"{top}/{rel}" in names, f"Missing expected entry: {rel}"
 
-        # Exclusions must never appear
-        for name in names:
-            assert "/__pycache__/" not in name
-            assert not name.endswith((".pyc", ".pyo", ".pyd"))
-            assert "/.git/" not in name and not name.endswith("/.git")
-            assert "/upstream/KiCad_Thermal_Sim/tests/" not in name
-            assert "/upstream/KiCad_Thermal_Sim/docs/" not in name
-            assert "/upstream/KiCad_Thermal_Sim/dist/" not in name
-            for excluded_script in (
-                "benchmark_fast_engine.py",
-                "benchmark_real_board.py",
-                "build_pcm_package.py",
-                "run_tests.py",
-            ):
-                assert not name.endswith(f"upstream/KiCad_Thermal_Sim/{excluded_script}")
-
-        # Validate RELEASE_METADATA.json
-        metadata = json.loads(zf.read(f"{top}/RELEASE_METADATA.json").decode("utf-8"))
-        assert metadata["version"] == version
-        assert len(metadata["commit_sha"]) >= 7 and metadata["commit_sha"] != "unknown"
-        assert (
-            len(metadata["upstream_submodule_sha"]) >= 7
-            and metadata["upstream_submodule_sha"] != "unknown"
-        )
-        assert metadata["upstream_version"] == mod.read_upstream_version(
-            REPO_ROOT / "upstream" / "KiCad_Thermal_Sim"
-        )
-        assert isinstance(metadata["native_binaries_included"], list)
-        assert metadata["built_at_utc"].endswith("Z")
-
-        # If native binary exists in workspace, it must be included & recorded
+        # Prebuilt native library must be included if present in workspace
         native_bin_dir = REPO_ROOT / "upstream" / "KiCad_Thermal_Sim" / "native" / "bin"
         if native_bin_dir.is_dir():
             for bin_file in native_bin_dir.iterdir():
                 if bin_file.is_file():
-                    rel_bin = f"upstream/KiCad_Thermal_Sim/native/bin/{bin_file.name}"
+                    rel_bin = f"engine/KiCad_Thermal_Sim/native/bin/{bin_file.name}"
                     assert f"{top}/{rel_bin}" in names
-                    assert rel_bin in metadata["native_binaries_included"]
+                    assert rel_bin in summary["metadata"]["native_binaries_included"]
+
+        # Repo/dev files and non-runtime engine files MUST be excluded
+        forbidden_exact = {
+            f"{top}/pyproject.toml",
+            f"{top}/UPSTREAM_SYNC.md",
+            f"{top}/RELEASE_METADATA.json",
+            f"{top}/engine/KiCad_Thermal_Sim/dependency_installer.py",
+            f"{top}/engine/KiCad_Thermal_Sim/thermalsim_cli.py",
+            f"{top}/engine/KiCad_Thermal_Sim/__main__.py",
+            f"{top}/engine/KiCad_Thermal_Sim/AGENTS.md",
+            f"{top}/engine/KiCad_Thermal_Sim/CLAUDE.md",
+            f"{top}/engine/KiCad_Thermal_Sim/README.md",
+            f"{top}/engine/KiCad_Thermal_Sim/benchmark_fast_engine.py",
+            f"{top}/engine/KiCad_Thermal_Sim/benchmark_real_board.py",
+            f"{top}/engine/KiCad_Thermal_Sim/build_pcm_package.py",
+            f"{top}/engine/KiCad_Thermal_Sim/run_tests.py",
+            f"{top}/engine/KiCad_Thermal_Sim/native/CMakeLists.txt",
+            f"{top}/engine/KiCad_Thermal_Sim/native/thermalsim_core.cpp",
+        }
+        assert names.isdisjoint(forbidden_exact), f"Forbidden files found: {names & forbidden_exact}"
+
+        for name in names:
+            rel_inside = name[len(top) + 1 :]
+            assert not rel_inside.startswith("scripts/"), f"Unexpected scripts/ entry: {name}"
+            assert not rel_inside.startswith("src/"), f"Unexpected src/ wrapper entry: {name}"
+            assert not rel_inside.startswith("tests/"), f"Unexpected tests/ entry: {name}"
+            assert not rel_inside.startswith("upstream/"), f"Unexpected upstream/ entry: {name}"
+            assert not rel_inside.startswith(".github/"), f"Unexpected .github/ entry: {name}"
+            assert "/.git" not in name and not rel_inside.startswith(".git")
+            assert "/__pycache__/" not in name
+            assert not name.endswith((".pyc", ".pyo", ".pyd"))
+            assert "/schema/" not in name
+            assert "/tests/" not in name
+            assert "/docs/" not in name
+            assert "/dist/" not in name
+            assert not name.endswith("CMakeLists.txt")
+            assert not name.endswith("thermalsim_core.cpp")
+
+        # End-user README must not contain developer/git instructions
+        readme_text = zf.read(f"{top}/README.md").decode("utf-8")
+        assert "python3 fabthermsim.py gui" in readme_text
+        assert "python3 fabthermsim.py inspect" in readme_text
+        assert "pip install -r requirements.txt" in readme_text
+        for dev_term in ("git clone", "sync_upstream", "pytest", "submodule"):
+            assert dev_term not in readme_text.lower()
+
+        # requirements.txt must list core runtime packages and optional wxPython comment
+        req_text = zf.read(f"{top}/requirements.txt").decode("utf-8")
+        assert "numpy" in req_text
+        assert "scipy" in req_text
+        assert "matplotlib" in req_text
+        assert "wxPython" in req_text
+
+
+def test_extracted_release_zip_runs_without_pythonpath_or_pcbnew(tmp_path: Path) -> None:
+    mod = _load_packager_module()
+    dist_dir = tmp_path / "dist"
+    extract_dir = tmp_path / "extracted"
+    summary = mod.build_release_zip(repo_root=REPO_ROOT, output_dir=dist_dir)
+
+    with zipfile.ZipFile(summary["zip_path"], "r") as zf:
+        zf.extractall(extract_dir)
+
+    release_root = extract_dir / f"FabThermSim-v{summary['version']}"
+    launcher = release_root / "fabthermsim.py"
+    assert launcher.is_file()
+
+    board_xml = tmp_path / "sample_board.xml"
+    board_xml.write_text(REV_C_MULTILAYER_XML, encoding="utf-8")
+
+    clean_env = dict(os.environ)
+    clean_env.pop("PYTHONPATH", None)
+    clean_env["THERMALSIM_HEADLESS"] = "1"
+
+    # Run sync-info from outside the repo with no PYTHONPATH
+    sync_proc = subprocess.run(
+        [sys.executable, str(launcher), "sync-info"],
+        cwd=str(tmp_path),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert sync_proc.returncode == 0, sync_proc.stderr
+    sync_payload = json.loads(sync_proc.stdout)
+    assert sync_payload["status"] == "ok"
+    assert sync_payload["pcbnew_shim_active"] is True
+    assert Path(sync_payload["upstream_dir"]).resolve() == (
+        release_root / "engine" / "KiCad_Thermal_Sim"
+    ).resolve()
+    assert sync_payload["capabilities"]["has_numpy"] is True
+    assert sync_payload["capabilities"]["has_scipy"] is True
+
+    # Run inspect on an IPC-2581 board with no PYTHONPATH and no pcbnew
+    inspect_proc = subprocess.run(
+        [sys.executable, str(launcher), "inspect", str(board_xml)],
+        cwd=str(tmp_path),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert inspect_proc.returncode == 0, inspect_proc.stderr
+    inspect_payload = json.loads(inspect_proc.stdout)
+    assert inspect_payload["command"] == "inspect"
+    assert inspect_payload["board"]["width_mm"] > 0.0
+    assert inspect_payload["stackup"]["layer_count"] == 4
+    assert len(inspect_payload["footprints"]) == 2
+    assert any(c["name"].startswith("U1.") for c in inspect_payload["thermal_candidates"])
 
 
 def test_build_release_zip_synthetic_tree_without_git_or_native_bin(tmp_path: Path) -> None:
@@ -133,7 +226,6 @@ def test_build_release_zip_synthetic_tree_without_git_or_native_bin(tmp_path: Pa
     fake_repo = tmp_path / "repo"
     out_dir = tmp_path / "dist"
 
-    # Populate minimal valid repository layout
     (fake_repo / "src" / "fabthermsim" / "__pycache__").mkdir(parents=True)
     (fake_repo / "scripts").mkdir(parents=True)
     upstream = fake_repo / "upstream" / "KiCad_Thermal_Sim"
@@ -143,7 +235,7 @@ def test_build_release_zip_synthetic_tree_without_git_or_native_bin(tmp_path: Pa
     (upstream / "docs").mkdir(parents=True)
 
     (fake_repo / "pyproject.toml").write_text('[project]\nname = "fabthermsim"\nversion = "9.9.9"\n', encoding="utf-8")
-    (fake_repo / "README.md").write_text("# FabThermSim\n", encoding="utf-8")
+    (fake_repo / "README.md").write_text("# Dev README\n", encoding="utf-8")
     (fake_repo / "UPSTREAM_SYNC.md").write_text("# Sync\n", encoding="utf-8")
     (fake_repo / "LICENSE").write_text("MIT\n", encoding="utf-8")
 
@@ -157,6 +249,8 @@ def test_build_release_zip_synthetic_tree_without_git_or_native_bin(tmp_path: Pa
     (upstream / "__init__.py").write_text("# upstream\n", encoding="utf-8")
     (upstream / "headless_api.py").write_text('PLUGIN_VERSION = "0.5.9"\n', encoding="utf-8")
     (upstream / "run_tests.py").write_text("# dev only\n", encoding="utf-8")
+    (upstream / "thermalsim_cli.py").write_text("# upstream cli\n", encoding="utf-8")
+    (upstream / "dependency_installer.py").write_text("# installer\n", encoding="utf-8")
     (upstream / "schema" / "job.schema.json").write_text("{}\n", encoding="utf-8")
     (upstream / "native" / "CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.16)\n", encoding="utf-8")
     (upstream / "native" / "thermalsim_core.cpp").write_text("// cpp\n", encoding="utf-8")
@@ -173,8 +267,19 @@ def test_build_release_zip_synthetic_tree_without_git_or_native_bin(tmp_path: Pa
 
     with zipfile.ZipFile(summary["zip_path"], "r") as zf:
         names = set(zf.namelist())
-        assert "FabThermSim-v9.9.9/upstream/KiCad_Thermal_Sim/headless_api.py" in names
-        assert "FabThermSim-v9.9.9/upstream/KiCad_Thermal_Sim/run_tests.py" not in names
-        assert "FabThermSim-v9.9.9/upstream/KiCad_Thermal_Sim/tests/unit/test_foo.py" not in names
-        assert "FabThermSim-v9.9.9/upstream/KiCad_Thermal_Sim/docs/guide.md" not in names
-        assert "FabThermSim-v9.9.9/src/fabthermsim/__pycache__/junk.pyc" not in names
+        assert "FabThermSim-v9.9.9/fabthermsim.py" in names
+        assert "FabThermSim-v9.9.9/requirements.txt" in names
+        assert "FabThermSim-v9.9.9/fabthermsim/__init__.py" in names
+        assert "FabThermSim-v9.9.9/engine/KiCad_Thermal_Sim/headless_api.py" in names
+        assert "FabThermSim-v9.9.9/pyproject.toml" not in names
+        assert "FabThermSim-v9.9.9/UPSTREAM_SYNC.md" not in names
+        assert "FabThermSim-v9.9.9/RELEASE_METADATA.json" not in names
+        assert "FabThermSim-v9.9.9/engine/KiCad_Thermal_Sim/run_tests.py" not in names
+        assert "FabThermSim-v9.9.9/engine/KiCad_Thermal_Sim/thermalsim_cli.py" not in names
+        assert "FabThermSim-v9.9.9/engine/KiCad_Thermal_Sim/dependency_installer.py" not in names
+        assert "FabThermSim-v9.9.9/engine/KiCad_Thermal_Sim/schema/job.schema.json" not in names
+        assert "FabThermSim-v9.9.9/engine/KiCad_Thermal_Sim/native/CMakeLists.txt" not in names
+        assert "FabThermSim-v9.9.9/engine/KiCad_Thermal_Sim/native/thermalsim_core.cpp" not in names
+        assert "FabThermSim-v9.9.9/engine/KiCad_Thermal_Sim/tests/unit/test_foo.py" not in names
+        assert "FabThermSim-v9.9.9/engine/KiCad_Thermal_Sim/docs/guide.md" not in names
+        assert "FabThermSim-v9.9.9/fabthermsim/__pycache__/junk.pyc" not in names

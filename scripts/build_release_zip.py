@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Package a self-contained FabThermSim release ZIP and SHA256SUMS.txt.
+"""Package a minimal, ready-to-run FabThermSim release ZIP and SHA256SUMS.txt.
 
 Builds ``dist/FabThermSim-v<version>.zip`` (with top-level folder
-``FabThermSim-v<version>/``) and ``dist/SHA256SUMS.txt`` without modifying
-anything inside ``upstream/KiCad_Thermal_Sim``.
+``FabThermSim-v<version>/``) and ``dist/SHA256SUMS.txt`` containing only the
+runtime Python packages, top-level launcher, end-user README, requirements,
+licenses, and prebuilt native engine binaries—without repository/dev files or
+modifying anything inside ``upstream/KiCad_Thermal_Sim``.
 """
 
 from __future__ import annotations
@@ -11,11 +13,9 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import hashlib
-import json
 from pathlib import Path
 import re
 import subprocess
-import sys
 from typing import Any, Dict, List, Optional, Tuple
 import zipfile
 
@@ -23,16 +23,28 @@ import zipfile
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 _EXCLUDED_DIR_NAMES = frozenset({".git", "__pycache__", "tests", "dist", "docs", ".pytest_cache"})
-_EXCLUDED_UPSTREAM_SCRIPTS = frozenset(
-    {
-        "benchmark_fast_engine.py",
-        "benchmark_real_board.py",
-        "build_pcm_package.py",
-        "run_tests.py",
-    }
-)
 _EXCLUDED_FILE_SUFFIXES = frozenset({".pyc", ".pyo", ".pyd"})
 _EXCLUDED_FILE_NAMES = frozenset({".DS_Store", "Thumbs.db"})
+
+# Exact runtime Python modules required from upstream/KiCad_Thermal_Sim.
+# Excludes dev scripts, benchmarks, tests, PCM packager, standalone CLI, and installer.
+_ENGINE_RUNTIME_PY_MODULES = (
+    "__init__.py",
+    "capabilities.py",
+    "electrical_solver.py",
+    "geometry_mapper.py",
+    "gui_dialogs.py",
+    "headless_api.py",
+    "native_core.py",
+    "pwl_parser.py",
+    "simulation_core.py",
+    "stackup_parser.py",
+    "thermal_plugin.py",
+    "thermal_report.py",
+    "thermal_solver.py",
+    "visualization.py",
+    "workflow.py",
+)
 
 
 def read_project_version(pyproject_path: Path) -> str:
@@ -127,6 +139,129 @@ def _walk_clean_files(root: Path, *, py_only: bool = False) -> List[Path]:
     return collected
 
 
+def build_release_readme(version: str) -> str:
+    """Generate a concise end-user README.md for the release ZIP."""
+    return f"""# FabThermSim v{version}
+
+**Standalone IPC-2581 PCB Thermal & DC-Current Simulator** powered by `KiCad_Thermal_Sim`.
+
+FabThermSim parses IPC-2581 (`.xml`, `.cvg`, `.zip`) board files directly and runs 2.5D steady-state/transient thermal and DC current-flow Joule heating simulations without requiring KiCad or `pcbnew`.
+
+## Key Features
+
+- **Pure IPC-2581 Input**: Loads `.xml`, `.cvg`, and `.zip` IPC-2581 boards with automatic stackup extraction and optional thickness overrides.
+- **Thermal & Electro-Thermal Solvers**:
+  - 2.5D multi-layer finite-difference thermal solver (steady-state and transient BDF2 with PWL power profiles)
+  - DC current-flow Joule heating solver (pad-to-pad flows, equipotential sharing, 2-pass electro-thermal coupling, via barrel diagnostics)
+  - Prebuilt native C++/OpenMP acceleration (with automatic NumPy/SciPy fallback)
+  - Heatsink / thermal-pad boundary support, interactive HTML reports, PNG thermal/current-density plots, parameter sweeps, and run comparisons
+- **Desktop GUI & CLI**: Includes both a standalone wxPython desktop application and a JSON-output command-line interface.
+
+## Requirements
+
+- Python 3.9 or newer
+- Install core simulation dependencies:
+
+```bash
+pip install -r requirements.txt
+```
+
+- **Optional (Desktop GUI)**: Install `wxPython` if you want to use the graphical interface:
+
+```bash
+pip install wxPython>=4.2
+```
+
+No `PYTHONPATH` setup or package installation of FabThermSim itself is required—run `fabthermsim.py` directly from this extracted folder.
+
+## Quick Start
+
+### Desktop GUI
+
+```bash
+# Launch the standalone desktop GUI
+python3 fabthermsim.py gui
+
+# Launch and load an IPC-2581 board immediately
+python3 fabthermsim.py gui board.xml
+```
+
+### Command-Line Interface (CLI)
+
+```bash
+# Inspect board dimensions, stackup, components, pads, and nets
+python3 fabthermsim.py inspect board.xml --pretty
+
+# Check bundled engine version and native C++/OpenMP capabilities
+python3 fabthermsim.py sync-info --pretty
+
+# Validate a simulation job without solving
+python3 fabthermsim.py validate board.xml --steady-state --pad U1.37=2.5W --pretty
+
+# Run a steady-state thermal simulation
+python3 fabthermsim.py run board.xml --steady-state --pad U1.37=2.5W --out ./results --pretty
+
+# Run with an explicit heatsink rectangle (x,y,width,height in mm)
+python3 fabthermsim.py run board.xml --steady-state --pad U1.37=2.5W \\
+  --use-heatsink --heatsink-rect 10,10,20,20 --out ./results
+
+# Run a DC current-flow Joule heating simulation
+python3 fabthermsim.py run board.xml --steady-state --current-flow "J1.1->U1.1,U1.2:12A" --out ./results
+
+# Run a 1D parameter sweep
+python3 fabthermsim.py sweep board.xml --param res --values 0.5,1.0,2.0 \\
+  --steady-state --pad U1.37=2.5W --out ./sweep_results
+
+# Compare two simulation output directories
+python3 fabthermsim.py compare ./results_a ./results_b --pretty
+```
+
+## 2D PCB Viewer & Visual Pad/Heatsink Selection
+
+In the desktop GUI, the split workspace displays the board and stackup summary on the left alongside an interactive **2D PCB Viewer** on the right:
+
+- **Navigation & Overlays**: Scroll wheel zooms at the cursor; middle-drag or right-drag pans; press `F` or double-click empty space to fit the board. Toggle `F.Cu`, inner layers (`In*`), `B.Cu`, `Vias`, component `Labels`, and `Heatsink` overlays, or filter/zoom by net and reference/pin.
+- **Visual Pad Selection**: Click or drag a selection box on the board (hold `Shift` or `Ctrl` to add/toggle pads) to pre-select heat-source pads before opening **Configure & Run Simulation...**. Inside the simulation settings dialog, **Add Selected** and **Pick...** open a split **Visual Pad Picker** with a synchronized 2D board view and pad table.
+- **Interactive Heatsink Drawing**: Switch to **Draw Heatsink** on the toolbar and drag rectangles directly over the PCB to add `User.Eco1` thermal-pad heatsink regions (synchronized with **Define Heatsink Region(s)...**).
+
+## License
+
+MIT License — see [LICENSE](LICENSE) and [engine/KiCad_Thermal_Sim/LICENSE.txt](engine/KiCad_Thermal_Sim/LICENSE.txt).
+"""
+
+
+def build_release_requirements() -> str:
+    """Generate requirements.txt for the standalone release ZIP."""
+    return (
+        "numpy>=1.20\n"
+        "scipy>=1.7\n"
+        "matplotlib>=3.5\n\n"
+        "# Optional: required only for the desktop GUI (`python3 fabthermsim.py gui`)\n"
+        "# wxPython>=4.2\n"
+    )
+
+
+def build_launcher_script() -> str:
+    """Generate the top-level ``fabthermsim.py`` launcher script."""
+    return (
+        "#!/usr/bin/env python3\n"
+        '"""Standalone launcher for FabThermSim (CLI and Desktop GUI)."""\n\n'
+        "from __future__ import annotations\n\n"
+        "from pathlib import Path\n"
+        "import sys\n\n\n"
+        "def _ensure_root_on_sys_path() -> None:\n"
+        "    root = str(Path(__file__).resolve().parent)\n"
+        "    if root not in sys.path:\n"
+        "        sys.path.insert(0, root)\n\n\n"
+        "def main() -> int:\n"
+        "    _ensure_root_on_sys_path()\n"
+        "    from fabthermsim.cli import main as cli_main\n\n"
+        "    return int(cli_main())\n\n\n"
+        'if __name__ == "__main__":\n'
+        "    raise SystemExit(main())\n"
+    )
+
+
 def collect_release_entries(repo_root: Path) -> Tuple[List[Tuple[Path, str]], List[str]]:
     """Collect ``(source_path, archive_relative_path)`` entries for the release ZIP.
 
@@ -134,72 +269,53 @@ def collect_release_entries(repo_root: Path) -> Tuple[List[Tuple[Path, str]], Li
     -------
     tuple
         ``(entries, native_binaries_included)`` where ``entries`` is sorted by
-        archive path and ``native_binaries_included`` lists relative archive paths
-        of any packaged files under ``upstream/KiCad_Thermal_Sim/native/bin/``.
+        archive path (relative to ``FabThermSim-v<version>/``) and
+        ``native_binaries_included`` lists archive paths of packaged native
+        binaries under ``engine/KiCad_Thermal_Sim/native/bin/``.
     """
     entries: Dict[str, Path] = {}
 
-    def add_required(rel_path: str) -> None:
-        src = repo_root / rel_path
+    def add_required(src_rel: str, arc_rel: str) -> None:
+        src = repo_root / src_rel
         if not src.is_file():
             raise FileNotFoundError(f"Required release file missing: {src}")
-        entries[rel_path] = src
+        entries[arc_rel] = src
 
-    def add_optional(rel_path: str) -> None:
-        src = repo_root / rel_path
+    def add_optional(src_rel: str, arc_rel: str) -> None:
+        src = repo_root / src_rel
         if src.is_file():
-            entries[rel_path] = src
+            entries[arc_rel] = src
 
-    # Top-level project files
-    for rel in ("pyproject.toml", "README.md", "UPSTREAM_SYNC.md", "LICENSE"):
-        add_required(rel)
+    add_required("LICENSE", "LICENSE")
 
-    # Package source tree
+    # Runtime fabthermsim package (flattened from src/fabthermsim -> fabthermsim/)
     src_pkg_dir = repo_root / "src" / "fabthermsim"
     if not src_pkg_dir.is_dir():
         raise FileNotFoundError(f"Package source directory missing: {src_pkg_dir}")
-    for file_path in _walk_clean_files(src_pkg_dir):
-        rel = file_path.relative_to(repo_root).as_posix()
-        entries[rel] = file_path
+    for py_path in _walk_clean_files(src_pkg_dir, py_only=True):
+        rel = f"fabthermsim/{py_path.relative_to(src_pkg_dir).as_posix()}"
+        entries[rel] = py_path
 
-    # Release & maintenance scripts
-    for rel in (
-        "scripts/build_native.py",
-        "scripts/sync_upstream.py",
-        "scripts/build_release_zip.py",
-    ):
-        add_required(rel)
-
-    # Upstream submodule runtime subset (strictly read-only)
+    # Minimal runtime engine subset from upstream/KiCad_Thermal_Sim -> engine/KiCad_Thermal_Sim/
     upstream_dir = repo_root / "upstream" / "KiCad_Thermal_Sim"
     if not upstream_dir.is_dir():
         raise FileNotFoundError(f"Upstream submodule directory missing: {upstream_dir}")
 
-    for py_path in _walk_clean_files(upstream_dir, py_only=True):
-        rel_in_upstream = py_path.relative_to(upstream_dir)
-        if len(rel_in_upstream.parts) == 1 and rel_in_upstream.name in _EXCLUDED_UPSTREAM_SCRIPTS:
-            continue
-        rel = py_path.relative_to(repo_root).as_posix()
-        entries[rel] = py_path
+    engine_prefix = "engine/KiCad_Thermal_Sim"
+    add_required("upstream/KiCad_Thermal_Sim/__init__.py", f"{engine_prefix}/__init__.py")
+    add_required("upstream/KiCad_Thermal_Sim/headless_api.py", f"{engine_prefix}/headless_api.py")
+    for mod_name in _ENGINE_RUNTIME_PY_MODULES:
+        add_optional(f"upstream/KiCad_Thermal_Sim/{mod_name}", f"{engine_prefix}/{mod_name}")
 
-    schema_dir = upstream_dir / "schema"
-    if not schema_dir.is_dir():
-        raise FileNotFoundError(f"Upstream schema directory missing: {schema_dir}")
-    for schema_file in _walk_clean_files(schema_dir):
-        rel = schema_file.relative_to(repo_root).as_posix()
-        entries[rel] = schema_file
-
-    add_required("upstream/KiCad_Thermal_Sim/native/CMakeLists.txt")
-    add_required("upstream/KiCad_Thermal_Sim/native/thermalsim_core.cpp")
-    add_required("upstream/KiCad_Thermal_Sim/LICENSE.txt")
-    add_optional("upstream/KiCad_Thermal_Sim/ThermalSim_icon.png")
+    add_required("upstream/KiCad_Thermal_Sim/LICENSE.txt", f"{engine_prefix}/LICENSE.txt")
+    add_optional("upstream/KiCad_Thermal_Sim/ThermalSim_icon.png", f"{engine_prefix}/ThermalSim_icon.png")
 
     native_binaries_included: List[str] = []
     native_bin_dir = upstream_dir / "native" / "bin"
     if native_bin_dir.is_dir():
         for bin_file in sorted(native_bin_dir.iterdir()):
             if bin_file.is_file() and not _is_excluded_file(bin_file):
-                rel = bin_file.relative_to(repo_root).as_posix()
+                rel = f"{engine_prefix}/native/bin/{bin_file.name}"
                 entries[rel] = bin_file
                 native_binaries_included.append(rel)
 
@@ -207,12 +323,28 @@ def collect_release_entries(repo_root: Path) -> Tuple[List[Tuple[Path, str]], Li
     return sorted_entries, native_binaries_included
 
 
+def _write_zip_text(
+    zf: zipfile.ZipFile,
+    arcname: str,
+    text: str,
+    *,
+    executable: bool = False,
+) -> None:
+    """Write UTF-8 text entry into ``zf`` with clean POSIX permissions."""
+    info = zipfile.ZipInfo(arcname)
+    info.date_time = datetime.now(timezone.utc).timetuple()[:6]
+    info.compress_type = zipfile.ZIP_DEFLATED
+    mode = 0o755 if executable else 0o644
+    info.external_attr = (0o100000 | mode) << 16
+    zf.writestr(info, text.encode("utf-8"))
+
+
 def build_release_zip(
     repo_root: Path = REPO_ROOT,
     output_dir: Optional[Path] = None,
     version: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Create ``FabThermSim-v<version>.zip`` and ``SHA256SUMS.txt`` in ``output_dir``."""
+    """Create minimal ``FabThermSim-v<version>.zip`` and ``SHA256SUMS.txt``."""
     repo_root = Path(repo_root).resolve()
     out_dir = Path(output_dir).resolve() if output_dir is not None else (repo_root / "dist")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -235,16 +367,23 @@ def build_release_zip(
         "built_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
 
+    generated_entries: List[Tuple[str, str, bool]] = [
+        ("README.md", build_release_readme(resolved_version), False),
+        ("fabthermsim.py", build_launcher_script(), True),
+        ("requirements.txt", build_release_requirements(), False),
+    ]
+
     archived_files: List[str] = []
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for rel_path, content, is_exec in sorted(generated_entries, key=lambda item: item[0]):
+            arcname = f"{top_dir}/{rel_path}"
+            _write_zip_text(zf, arcname, content, executable=is_exec)
+            archived_files.append(arcname)
+
         for src_path, rel_path in entries:
             arcname = f"{top_dir}/{rel_path}"
             zf.write(src_path, arcname=arcname)
             archived_files.append(arcname)
-
-        metadata_arcname = f"{top_dir}/RELEASE_METADATA.json"
-        zf.writestr(metadata_arcname, json.dumps(metadata, indent=2) + "\n")
-        archived_files.append(metadata_arcname)
 
     zip_sha256 = _sha256_file(zip_path)
     sha256_path.write_text(f"{zip_sha256}  {zip_name}\n", encoding="utf-8")
@@ -256,14 +395,14 @@ def build_release_zip(
         "sha256": zip_sha256,
         "size_bytes": zip_path.stat().st_size,
         "file_count": len(archived_files),
-        "archived_files": archived_files,
+        "archived_files": sorted(archived_files),
         "metadata": metadata,
     }
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Build self-contained FabThermSim release ZIP and SHA256SUMS.txt."
+        description="Build minimal ready-to-run FabThermSim release ZIP and SHA256SUMS.txt."
     )
     parser.add_argument(
         "--repo-root",

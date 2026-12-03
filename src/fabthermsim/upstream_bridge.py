@@ -25,10 +25,34 @@ from .ipc2581 import IPC2581Document, parse_ipc2581
 
 IPC2581_EXTENSIONS = frozenset({".xml", ".cvg", ".zip", ".ipc2581", ".ipc"})
 
-_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-_UPSTREAM_PARENT = _REPO_ROOT / "upstream"
-_UPSTREAM_DIR = _UPSTREAM_PARENT / "KiCad_Thermal_Sim"
+_PKG_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = _PKG_DIR.parent.parent
 _UPSTREAM_PKG = "KiCad_Thermal_Sim"
+
+
+def _resolve_upstream_parent() -> Path:
+    """Locate the parent directory containing the ``KiCad_Thermal_Sim`` engine.
+
+    Supports both the flat runtime release layout
+    (``<root>/fabthermsim/`` + ``<root>/engine/KiCad_Thermal_Sim/``) and the
+    development repository layout
+    (``<repo>/src/fabthermsim/`` + ``<repo>/upstream/KiCad_Thermal_Sim/``).
+    """
+    candidates = (
+        _PKG_DIR.parent / "engine",
+        _PKG_DIR.parent / "upstream",
+        _REPO_ROOT / "upstream",
+        _REPO_ROOT / "engine",
+    )
+    for parent in candidates:
+        pkg_dir = parent / _UPSTREAM_PKG
+        if pkg_dir.is_dir() and (pkg_dir / "__init__.py").is_file():
+            return parent
+    return _REPO_ROOT / "upstream"
+
+
+_UPSTREAM_PARENT = _resolve_upstream_parent()
+_UPSTREAM_DIR = _UPSTREAM_PARENT / _UPSTREAM_PKG
 
 _INITIALIZED = False
 _STACKUP_PATCHED = False
@@ -36,7 +60,7 @@ _LOADER_REGISTERED = False
 
 
 def get_upstream_dir() -> Path:
-    """Return the path to the ``upstream/KiCad_Thermal_Sim`` submodule."""
+    """Return the resolved path to the bundled ``KiCad_Thermal_Sim`` package."""
     return _UPSTREAM_DIR
 
 
@@ -128,11 +152,14 @@ def init_upstream(headless: bool = True, force_shim: bool = False) -> ModuleType
     types.ModuleType
         The imported ``KiCad_Thermal_Sim`` package module.
     """
-    global _INITIALIZED
+    global _INITIALIZED, _UPSTREAM_PARENT, _UPSTREAM_DIR
+    if not _UPSTREAM_DIR.is_dir():
+        _UPSTREAM_PARENT = _resolve_upstream_parent()
+        _UPSTREAM_DIR = _UPSTREAM_PARENT / _UPSTREAM_PKG
     if not _UPSTREAM_DIR.is_dir():
         raise FileNotFoundError(
-            f"Upstream submodule directory not found at '{_UPSTREAM_DIR}'. "
-            "Run: git submodule update --init --recursive"
+            f"ThermalSim engine directory not found at '{_UPSTREAM_DIR}'. "
+            "In a development checkout, run: git submodule update --init --recursive"
         )
 
     if headless:
@@ -295,6 +322,8 @@ def load_board(
 
 def _read_git_head_short(repo_dir: Path) -> str:
     """Return short git SHA for ``repo_dir``, or empty string if unavailable."""
+    if not (repo_dir / ".git").exists():
+        return ""
     try:
         proc = subprocess.run(
             ["git", "rev-parse", "--short", "HEAD"],
