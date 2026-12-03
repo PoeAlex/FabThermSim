@@ -1,0 +1,404 @@
+"""Comprehensive unit and integration tests for ``fabthermsim.ipc2581``."""
+
+from __future__ import annotations
+
+import gzip
+import math
+import shutil
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+import pytest
+
+_TESTS_DIR = str(Path(__file__).resolve().parent)
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+
+from fabthermsim.ipc2581 import (
+    BoundingBox,
+    Point2D,
+    parse_ipc2581,
+    parse_ipc2581_bytes,
+    resolve_layer_span,
+    unit_scale_to_mm,
+)
+from fixtures.ipc2581_samples import (
+    MULTI_UNIT_REV_B_XML,
+    REV_A_EDGE_CUTS_MISSING_THICKNESS_XML,
+    REV_C_MULTILAYER_XML,
+)
+
+
+def test_unit_scale_to_mm_case_insensitive():
+    """Verify unit conversion multipliers across supported IPC-2581 unit strings."""
+    assert unit_scale_to_mm("MILLIMETER") == pytest.approx(1.0)
+    assert unit_scale_to_mm("mm") == pytest.approx(1.0)
+    assert unit_scale_to_mm("Inch") == pytest.approx(25.4)
+    assert unit_scale_to_mm("micron") == pytest.approx(0.001)
+    assert unit_scale_to_mm("UM") == pytest.approx(0.001)
+    assert unit_scale_to_mm("mil") == pytest.approx(0.0254)
+    with pytest.raises(ValueError):
+        unit_scale_to_mm("PARSEC")
+
+
+def test_rev_c_multilayer_stackup_and_outline():
+    """Verify out-of-order StackupLayer sorting, mask subtraction, and Profile cutouts."""
+    doc = parse_ipc2581_bytes(REV_C_MULTILAYER_XML.encode("utf-8"), source_path="rev_c.xml")
+
+    assert doc.revision == "C"
+    assert doc.units_original == "MILLIMETER"
+    assert doc.step_name == "TEST_4L_BOARD"
+    assert doc.copper_layer_names() == ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]
+
+    assert [c.thickness_mm for c in doc.stackup.copper_layers] == pytest.approx(
+        [0.070, 0.035, 0.035, 0.035]
+    )
+    assert [c.side for c in doc.stackup.copper_layers] == ["TOP", "INTERNAL", "INTERNAL", "BOTTOM"]
+    assert [c.polarity for c in doc.stackup.copper_layers] == ["POSITIVE", "NEGATIVE", "POSITIVE", "POSITIVE"]
+    assert list(doc.stackup.dielectric_gaps_mm) == pytest.approx([0.200, 1.060, 0.165])
+    assert doc.stackup.overall_thickness_mm == pytest.approx(1.620)
+    assert doc.stackup.board_thickness_mm == pytest.approx(1.600)
+    assert doc.stackup.thickness_fallback_used is False
+
+    # Profile with PolyStepCurve rounded corner and 1 cutout
+    assert doc.board_outline is not None
+    assert len(doc.board_outline.cutouts) == 1
+    assert len(doc.board_outline.points) > 5
+    assert doc.board_bbox == pytest.approx(BoundingBox(0.0, 0.0, 50.0, 40.0))
+
+
+def test_rev_c_components_pads_and_all_primitives():
+    """Verify BOM merge, Package/Pin fallback, mask filtering, and all standard/user primitives."""
+    doc = parse_ipc2581_bytes(REV_C_MULTILAYER_XML.encode("utf-8"))
+
+    # Component + BOM value merge
+    assert "U1" in doc.components
+    assert doc.components["U1"].value == "L9960T"
+    assert doc.components["U1"].rotation_deg == pytest.approx(90.0)
+    assert doc.components["J1"].mount_type == "THMT"
+
+    # Mask layer pads must be filtered out; U1.37 appears only once on F.Cu
+    u1_37 = doc.find_pad("U1.37")
+    assert len(u1_37) == 1
+    p37 = u1_37[0]
+    assert p37.net_name == "GND"  # propagated from LogicalNet
+    assert p37.shape == "RECT_CHAMFER"
+    assert p37.width_mm == pytest.approx(2.0)
+    assert p37.height_mm == pytest.approx(1.0)
+    assert p37.rotation_deg == pytest.approx(30.0)
+    assert p37.chamfer_ratio == pytest.approx(0.25)
+    assert p37.chamfer_positions == (1 | 8)  # upperLeft + lowerRight
+
+    # U1.1 omitted <Location>, resolved via Component (25, 20, rot=90) + Package Pin (-2, 0) -> (25, 18)
+    u1_1 = doc.find_pad("U1.1")[0]
+    assert u1_1.x_mm == pytest.approx(25.0)
+    assert u1_1.y_mm == pytest.approx(18.0)
+    assert u1_1.rotation_deg == pytest.approx(90.0)
+    assert u1_1.usage == "TOEPRINT"
+
+    # RectRound
+    p2 = doc.find_pad("U1.2")[0]
+    assert p2.shape == "RECT_ROUND"
+    assert p2.corner_radius_mm == pytest.approx(0.2)
+    assert p2.rotation_deg == pytest.approx(45.0)
+
+    # Oval
+    p3 = doc.find_pad("U1.3")[0]
+    assert p3.shape == "OVAL"
+    assert p3.width_mm == pytest.approx(1.8)
+    assert p3.height_mm == pytest.approx(0.9)
+
+    # RectCorner off-center shift: (-0.5..1.5, -0.25..0.75) -> center offset (+0.5, +0.25)
+    p4 = doc.find_pad("U1.4")[0]
+    assert p4.shape == "RECT_CORNER"
+    assert p4.x_mm == pytest.approx(34.5)
+    assert p4.y_mm == pytest.approx(20.25)
+    assert p4.width_mm == pytest.approx(2.0)
+    assert p4.height_mm == pytest.approx(1.0)
+
+    # Donut, Diamond, Octagon, Thermal, Butterfly, UserSpecial Polygon
+    assert doc.find_pad("U1.5")[0].shape == "DONUT"
+    assert doc.find_pad("U1.5")[0].custom_polygon is not None
+    assert len(doc.find_pad("U1.5")[0].custom_polygon.cutouts) == 1
+    assert doc.find_pad("U1.6")[0].shape == "DIAMOND"
+    assert doc.find_pad("U1.7")[0].shape == "OCTAGON"
+    assert doc.find_pad("U1.8")[0].shape == "THERMAL"
+    assert doc.find_pad("U1.9")[0].shape == "BUTTERFLY"
+    p10 = doc.find_pad("U1.10")[0]
+    assert p10.shape == "POLYGON"
+    assert p10.custom_polygon is not None
+    assert len(p10.custom_polygon.points) == 4
+
+    # Consolidated PTH pad J1.1 spanning F.Cu..B.Cu
+    j1_1 = doc.find_pad("J1.1")
+    assert len(j1_1) == 1
+    assert j1_1[0].plating_status == "PLATED"
+    assert j1_1[0].drill_x_mm == pytest.approx(0.8)
+    assert j1_1[0].layer_refs == ("F.Cu", "In1.Cu", "In2.Cu", "B.Cu")
+
+
+def test_rev_c_traces_arcs_vias_holes_zones_and_eco1():
+    """Verify traces, CW/CCW arcs, through/blind/buried vias, NPTH, slots, negative zones, and Eco1."""
+    doc = parse_ipc2581_bytes(REV_C_MULTILAYER_XML.encode("utf-8"))
+
+    # Traces: 1 Line + 2 segments from Polyline
+    assert len(doc.traces) == 3
+    assert doc.traces[0].width_mm == pytest.approx(0.20)
+    assert doc.traces[0].net_name == "VIN"
+
+    # Arcs: CCW and CW midpoints
+    assert len(doc.arcs) == 2
+    arc_ccw, arc_cw = doc.arcs
+    assert arc_ccw.clockwise is False
+    # Center (25, 25), start (25, 20) -> -90 deg, end (30, 25) -> 0 deg, CCW mid = -45 deg
+    assert arc_ccw.mid.x_mm == pytest.approx(25.0 + 5.0 * math.cos(-math.pi / 4.0))
+    assert arc_ccw.mid.y_mm == pytest.approx(25.0 + 5.0 * math.sin(-math.pi / 4.0))
+
+    assert arc_cw.clockwise is True
+    # Center (30, 20), start (30, 25) -> +90 deg, end (35, 20) -> 0 deg, CW mid = +45 deg
+    assert arc_cw.mid.x_mm == pytest.approx(30.0 + 5.0 * math.cos(math.pi / 4.0))
+    assert arc_cw.mid.y_mm == pytest.approx(20.0 + 5.0 * math.sin(math.pi / 4.0))
+
+    # Vias: through, blind, buried
+    vias_by_name = {v.name: v for v in doc.vias}
+    assert set(vias_by_name) == {"V_THRU", "V_BLIND", "V_BURIED"}
+    assert vias_by_name["V_THRU"].layer_refs == ("F.Cu", "In1.Cu", "In2.Cu", "B.Cu")
+    assert vias_by_name["V_THRU"].outer_diameter_mm == pytest.approx(0.6)
+    assert vias_by_name["V_BLIND"].layer_refs == ("F.Cu", "In1.Cu")
+    assert vias_by_name["V_BURIED"].layer_refs == ("In1.Cu", "In2.Cu")
+
+    # Holes: PTH1 (PLATED), MNT1 (NONPLATED), SLOT_SHIELD (PLATED slot)
+    holes_by_name = {h.name: h for h in doc.holes}
+    assert holes_by_name["MNT1"].plating_status == "NONPLATED"
+    assert holes_by_name["MNT1"].drill_x_mm == pytest.approx(3.2)
+    assert holes_by_name["PTH1"].component_ref == "J1"
+    assert holes_by_name["PTH1"].pin == "1"
+    assert holes_by_name["SLOT_SHIELD"].is_slot is True
+    assert holes_by_name["SLOT_SHIELD"].rotation_deg == pytest.approx(90.0)
+    assert holes_by_name["SLOT_SHIELD"].drill_x_mm == pytest.approx(1.6)
+    assert holes_by_name["SLOT_SHIELD"].drill_y_mm == pytest.approx(0.8)
+
+    # Zones: F.Cu contour with cutout + In1.Cu negative polarity polygon
+    assert len(doc.zones) == 2
+    z_fcu, z_in1 = doc.zones
+    assert z_fcu.layer_ref == "F.Cu"
+    assert z_fcu.polarity == "POSITIVE"
+    assert len(z_fcu.polygon.cutouts) == 1
+    assert z_in1.layer_ref == "In1.Cu"
+    assert z_in1.polarity == "NEGATIVE"
+
+    # Eco1 heatsink shape
+    assert len(doc.eco1_shapes) == 1
+    hs = doc.eco1_shapes[0]
+    assert hs.layer_ref == "User.Eco1"
+    assert hs.bbox == pytest.approx(BoundingBox(15.0, 15.0, 35.0, 25.0))
+
+    # Nets from LogicalNet, PhyNetGroup, and Set/@net
+    assert set(doc.nets) == {"VIN", "GND", "VOUT"}
+    assert doc.nets["VOUT"].phy_net_points == (("F.Cu", 30.0, 20.0),)
+
+
+def test_multi_unit_step_repeat_and_fallback_stackup():
+    """Verify micron+inch mixed units, StepRepeat expansion, and missing-Stackup fallback."""
+    doc = parse_ipc2581_bytes(MULTI_UNIT_REV_B_XML.encode("utf-8"))
+
+    assert doc.revision == "B"
+    assert doc.step_name == "PANEL"
+    assert doc.copper_layer_names() == ["Top", "Bottom"]
+    assert doc.stackup.thickness_fallback_used is True
+    assert doc.stackup.board_thickness_mm == pytest.approx(1.6)
+    assert doc.board_bbox == pytest.approx(BoundingBox(0.0, 0.0, 60.0, 30.0))
+
+    # 2 repeated instances from nx=2, dx=25mm
+    assert len(doc.components) == 2
+    assert len(doc.pads) == 2
+    assert len(doc.traces) == 2
+
+    # DictionaryStandard in INCH: 0.100 in = 2.54 mm, 0.050 in = 1.27 mm
+    for pad in doc.pads:
+        assert pad.width_mm == pytest.approx(2.54)
+        assert pad.height_mm == pytest.approx(1.27)
+
+    xs = sorted(p.x_mm for p in doc.pads)
+    assert xs == pytest.approx([5.0, 30.0])
+    assert doc.traces[0].width_mm == pytest.approx(0.25)
+
+
+def test_rev_a_inch_units_edge_cuts_fallback_and_eco1():
+    """Verify Rev A INCH scaling, missing thicknesses fallback, Edge.Cuts outline, and ECO1 circle."""
+    doc = parse_ipc2581_bytes(REV_A_EDGE_CUTS_MISSING_THICKNESS_XML.encode("utf-8"))
+
+    assert doc.revision == "A"
+    assert doc.stackup.thickness_fallback_used is True
+    assert [c.thickness_mm for c in doc.stackup.copper_layers] == pytest.approx([0.035, 0.035])
+    assert doc.stackup.board_thickness_mm == pytest.approx(1.6)
+    assert doc.board_bbox == pytest.approx(BoundingBox(0.0, 0.0, 50.8, 25.4))
+
+    assert len(doc.eco1_shapes) == 1
+    assert doc.eco1_shapes[0].kind == "CIRCLE"
+    assert doc.eco1_shapes[0].diameter_mm == pytest.approx(12.7)
+    assert doc.eco1_shapes[0].center == pytest.approx(Point2D(25.4, 12.7))
+
+
+def test_zip_cvg_and_gzip_containers(tmp_path: Path):
+    """Verify .xml, .cvg, .zip, and gzipped IPC-2581 containers all parse identically."""
+    xml_path = tmp_path / "board.xml"
+    cvg_path = tmp_path / "board.cvg"
+    zip_path = tmp_path / "board.zip"
+    cvg_zip_path = tmp_path / "board_compressed.cvg"
+    gz_path = tmp_path / "board.xml.gz"
+
+    payload = REV_C_MULTILAYER_XML.encode("utf-8")
+    xml_path.write_bytes(payload)
+    cvg_path.write_bytes(payload)
+
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("__MACOSX/._ignore.xml", b"<bad/>")
+        zf.writestr("design.xml", payload)
+
+    with zipfile.ZipFile(cvg_zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("design.cvg", payload)
+
+    with gzip.open(gz_path, "wb") as gz:
+        gz.write(payload)
+
+    for p in (xml_path, cvg_path, zip_path, cvg_zip_path, gz_path):
+        doc = parse_ipc2581(p)
+        assert doc.copper_layer_names() == ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]
+        assert len(doc.find_pad("U1.37")) == 1
+
+
+def test_error_handling_and_span_helper(tmp_path: Path):
+    """Verify clean errors on missing/malformed inputs and span helper edge cases."""
+    with pytest.raises(FileNotFoundError):
+        parse_ipc2581(tmp_path / "missing.xml")
+
+    bad_xml = tmp_path / "bad.xml"
+    bad_xml.write_text("<IPC-2581><unclosed>", encoding="utf-8")
+    with pytest.raises(ValueError):
+        parse_ipc2581(bad_xml)
+
+    no_step = tmp_path / "empty_step.xml"
+    no_step.write_text("<IPC-2581 revision='C'><Ecad/></IPC-2581>", encoding="utf-8")
+    with pytest.raises(ValueError):
+        parse_ipc2581(no_step)
+
+    assert resolve_layer_span("In2.Cu", "F.Cu", ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]) == (
+        "F.Cu",
+        "In1.Cu",
+        "In2.Cu",
+    )
+
+
+def test_stackup_inch_override_mirror_pad_and_userspecial_composite():
+    """Verify Stackup units override, mirrored pad Xform, composite UserSpecial, and to_stackup_dict."""
+    xml_text = """<?xml version="1.0" encoding="UTF-8"?>
+    <IPC-2581 revision="C">
+      <Ecad name="Design">
+        <CadHeader units="MILLIMETER"/>
+        <CadData>
+          <Layer name="F.Cu" layerFunction="CONDUCTOR" side="TOP"/>
+          <Layer name="DIEL" layerFunction="DIELCORE" side="INTERNAL"/>
+          <Layer name="B.Cu" layerFunction="CONDUCTOR" side="BOTTOM"/>
+          <Stackup name="InchStack" units="INCH" overallThickness="0.062">
+            <StackupLayer layerOrGroupRef="F.Cu" thickness="0.0014" sequence="0"/>
+            <StackupLayer layerOrGroupRef="DIEL" thickness="0.0592" sequence="1"/>
+            <StackupLayer layerOrGroupRef="B.Cu" thickness="0.0014" sequence="2"/>
+          </Stackup>
+          <Step name="BOARD" type="BOARD">
+            <LayerFeature layerRef="F.Cu">
+              <Set net="SIG">
+                <Pad>
+                  <Location x="10.0" y="10.0"/>
+                  <Xform rotation="45.0" mirror="true"/>
+                  <RectCenter width="2.0" height="1.0"/>
+                  <PinRef componentRef="D1" pin="1"/>
+                </Pad>
+                <Features>
+                  <Location x="5.0" y="5.0"/>
+                  <UserSpecial>
+                    <Line startX="0.0" startY="0.0" endX="4.0" endY="0.0">
+                      <LineDesc lineWidth="0.25"/>
+                    </Line>
+                    <Arc startX="4.0" startY="0.0" endX="4.0" endY="4.0" centerX="4.0" centerY="2.0" clockwise="false">
+                      <LineDesc lineWidth="0.25"/>
+                    </Arc>
+                  </UserSpecial>
+                </Features>
+              </Set>
+            </LayerFeature>
+          </Step>
+        </CadData>
+      </Ecad>
+    </IPC-2581>
+    """
+    doc = parse_ipc2581_bytes(xml_text.encode("utf-8"))
+    assert doc.stackup.board_thickness_mm == pytest.approx(0.062 * 25.4)
+    assert doc.stackup.copper_layers[0].thickness_mm == pytest.approx(0.0014 * 25.4)
+    sdict = doc.stackup.to_stackup_dict()
+    assert len(sdict["copper"]) == 2
+    assert len(sdict["dielectric_gaps_mm"]) == 1
+
+    pad = doc.find_pad("D1.1")[0]
+    assert pad.mirror is True
+    assert pad.rotation_deg == pytest.approx(45.0)
+    assert len(doc.traces) == 1
+    assert doc.traces[0].start == pytest.approx(Point2D(5.0, 5.0))
+    assert doc.traces[0].end == pytest.approx(Point2D(9.0, 5.0))
+    assert len(doc.arcs) == 1
+    assert doc.arcs[0].center == pytest.approx(Point2D(9.0, 7.0))
+
+
+def test_real_kicad_cli_export_an4867_and_esp32(tmp_path: Path):
+    """Export real KiCad PCBs via kicad-cli (when available) and validate parsed parity."""
+    kicad_cli = shutil.which("kicad-cli")
+    an4867 = Path("/home/prolokant/Work/AN4867_L9960_ThermalTest/AN4867_L9960.kicad_pcb")
+    esp32 = Path("/home/prolokant/Work/ESP32_RGB/ESP32_RGB.kicad_pcb")
+    if not kicad_cli or not an4867.exists():
+        pytest.skip("kicad-cli or sample KiCad board not available")
+
+    out_xml = tmp_path / "an4867.xml"
+    out_zip = tmp_path / "an4867.zip"
+    subprocess.run(
+        [kicad_cli, "pcb", "export", "ipc2581", "-o", str(out_xml), str(an4867)],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [kicad_cli, "pcb", "export", "ipc2581", "--compress", "-o", str(out_zip), str(an4867)],
+        check=True,
+        capture_output=True,
+    )
+
+    doc_xml = parse_ipc2581(out_xml)
+    doc_zip = parse_ipc2581(out_zip)
+
+    assert doc_xml.copper_layer_names() == ["F.Cu", "In1.Cu", "In2.Cu", "In3.Cu", "In4.Cu", "B.Cu"]
+    assert doc_xml.stackup.board_thickness_mm == pytest.approx(1.6)
+    assert list(doc_xml.stackup.dielectric_gaps_mm) == pytest.approx([0.2, 0.36, 0.2, 0.36, 0.2])
+    assert doc_xml.board_bbox == pytest.approx(BoundingBox(100.0, -180.0, 180.0, -100.0))
+    assert len(doc_xml.pads) == 37
+    assert len(doc_xml.vias) == 35
+    assert len(doc_xml.zones) == 6
+    assert len(doc_xml.eco1_shapes) == 1
+    assert doc_xml.find_pad("U1.37")[0].net_name == "GND"
+    assert len(doc_zip.pads) == len(doc_xml.pads)
+
+    if esp32.exists():
+        esp_xml = tmp_path / "esp32.xml"
+        subprocess.run(
+            [kicad_cli, "pcb", "export", "ipc2581", "-o", str(esp_xml), str(esp32)],
+            check=True,
+            capture_output=True,
+        )
+        esp_doc = parse_ipc2581(esp_xml)
+        assert esp_doc.copper_layer_names() == ["F.Cu", "B.Cu"]
+        assert len(esp_doc.traces) > 200
+        assert len(esp_doc.vias) == 15
+        j2_sh = esp_doc.find_pad("J2.SH")
+        assert len(j2_sh) == 4
+        assert all(p.plating_status == "PLATED" for p in j2_sh)
+        assert all(p.rotation_deg == pytest.approx(0.0) for p in j2_sh)
+        assert all(p.drill_x_mm == pytest.approx(0.6) and p.drill_y_mm == pytest.approx(1.2) for p in j2_sh)

@@ -1,0 +1,574 @@
+"""End-to-end tests for ``fabthermsim.api``, ``fabthermsim.cli``, and ``fabthermsim.__main__``."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import zipfile
+
+import pytest
+
+import fabthermsim
+from fabthermsim import api, cli, pcbnew_shim
+
+
+SAMPLE_4L_IPC2581_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<IPC-2581 xmlns="http://webstds.ipc.org/2581" revision="C">
+  <Content roleRef="Owner">
+    <FunctionMode mode="ASSEMBLY"/>
+    <StepRef name="SIM_BOARD"/>
+    <DictionaryLineDesc units="MILLIMETER">
+      <EntryLineDesc id="TRACE_2MM">
+        <LineDesc lineWidth="2.0" lineEnd="ROUND"/>
+      </EntryLineDesc>
+    </DictionaryLineDesc>
+    <DictionaryStandard units="MILLIMETER">
+      <EntryStandard id="PAD_TH">
+        <RectCenter width="4.0" height="4.0"/>
+      </EntryStandard>
+      <EntryStandard id="PAD_SIG">
+        <RectCenter width="2.0" height="2.0"/>
+      </EntryStandard>
+      <EntryStandard id="PAD_PTH">
+        <Circle diameter="2.4"/>
+      </EntryStandard>
+      <EntryStandard id="VIA_PAD">
+        <Circle diameter="0.8"/>
+      </EntryStandard>
+    </DictionaryStandard>
+  </Content>
+  <Bom name="BOM">
+    <BomHeader revision="1.0" assembly="SIM"/>
+    <BomItem OEMDesignNumberRef="REG" quantity="1" category="ELECTRICAL">
+      <RefDes name="U1" packageRef="QFN_PKG" layerRef="F.Cu" populate="true"/>
+      <Characteristics category="ELECTRICAL">
+        <Textual definitionSource="SIM" textualCharacteristicName="Value" textualCharacteristicValue="VREG_5A"/>
+      </Characteristics>
+    </BomItem>
+    <BomItem OEMDesignNumberRef="HDR" quantity="1" category="ELECTRICAL">
+      <RefDes name="J1" packageRef="HDR_PKG" layerRef="F.Cu" populate="true"/>
+      <Characteristics category="ELECTRICAL">
+        <Textual definitionSource="SIM" textualCharacteristicName="Value" textualCharacteristicValue="CONN_IN"/>
+      </Characteristics>
+    </BomItem>
+  </Bom>
+  <Ecad name="Design">
+    <CadHeader units="MILLIMETER"/>
+    <CadData>
+      <Layer name="F.Cu" layerFunction="CONDUCTOR" polarity="POSITIVE" side="TOP"/>
+      <Layer name="DIEL_1" layerFunction="DIELPREG" polarity="POSITIVE" side="INTERNAL"/>
+      <Layer name="In1.Cu" layerFunction="CONDUCTOR" polarity="POSITIVE" side="INTERNAL"/>
+      <Layer name="DIEL_2" layerFunction="DIELCORE" polarity="POSITIVE" side="INTERNAL"/>
+      <Layer name="In2.Cu" layerFunction="CONDUCTOR" polarity="POSITIVE" side="INTERNAL"/>
+      <Layer name="DIEL_3" layerFunction="DIELPREG" polarity="POSITIVE" side="INTERNAL"/>
+      <Layer name="B.Cu" layerFunction="CONDUCTOR" polarity="POSITIVE" side="BOTTOM"/>
+      <Layer name="DRILL_THRU" layerFunction="DRILL" polarity="POSITIVE" side="ALL">
+        <Span fromLayer="F.Cu" toLayer="B.Cu"/>
+      </Layer>
+      <Stackup name="Stack4L" overallThickness="1.60" whereMeasured="METAL">
+        <StackupGroup name="Core" thickness="1.60">
+          <StackupLayer layerOrGroupRef="F.Cu" thickness="0.035" sequence="1"/>
+          <StackupLayer layerOrGroupRef="DIEL_1" thickness="0.200" sequence="2"/>
+          <StackupLayer layerOrGroupRef="In1.Cu" thickness="0.035" sequence="3"/>
+          <StackupLayer layerOrGroupRef="DIEL_2" thickness="1.060" sequence="4"/>
+          <StackupLayer layerOrGroupRef="In2.Cu" thickness="0.035" sequence="5"/>
+          <StackupLayer layerOrGroupRef="DIEL_3" thickness="0.200" sequence="6"/>
+          <StackupLayer layerOrGroupRef="B.Cu" thickness="0.035" sequence="7"/>
+        </StackupGroup>
+      </Stackup>
+      <Step name="SIM_BOARD" type="BOARD">
+        <Datum x="0.0" y="0.0"/>
+        <Profile>
+          <Contour>
+            <Polygon>
+              <PolyBegin x="0.0" y="0.0"/>
+              <PolyStepSegment x="40.0" y="0.0"/>
+              <PolyStepSegment x="40.0" y="30.0"/>
+              <PolyStepSegment x="0.0" y="30.0"/>
+            </Polygon>
+          </Contour>
+        </Profile>
+        <Package name="QFN_PKG">
+          <Pin number="1" electricalType="ELECTRICAL" type="SURFACE">
+            <Location x="-3.0" y="0.0"/>
+            <StandardPrimitiveRef id="PAD_SIG"/>
+          </Pin>
+          <Pin number="37" electricalType="ELECTRICAL" type="SURFACE">
+            <Location x="0.0" y="0.0"/>
+            <StandardPrimitiveRef id="PAD_TH"/>
+          </Pin>
+        </Package>
+        <Package name="HDR_PKG">
+          <Pin number="1" electricalType="ELECTRICAL" type="THRU">
+            <Location x="0.0" y="0.0"/>
+            <StandardPrimitiveRef id="PAD_PTH"/>
+          </Pin>
+        </Package>
+        <Component refDes="U1" packageRef="QFN_PKG" layerRef="F.Cu" mountType="SMT">
+          <Location x="24.0" y="15.0"/>
+        </Component>
+        <Component refDes="J1" packageRef="HDR_PKG" layerRef="F.Cu" mountType="THMT">
+          <Location x="6.0" y="15.0"/>
+        </Component>
+        <LogicalNet name="VIN">
+          <PinRef componentRef="J1" pin="1"/>
+          <PinRef componentRef="U1" pin="1"/>
+        </LogicalNet>
+        <LogicalNet name="GND">
+          <PinRef componentRef="U1" pin="37"/>
+        </LogicalNet>
+        <LayerFeature layerRef="F.Cu">
+          <Set net="VIN" polarity="POSITIVE" padUsage="TOEPRINT">
+            <Pad>
+              <Location x="6.0" y="15.0"/>
+              <StandardPrimitiveRef id="PAD_PTH"/>
+              <PinRef componentRef="J1" pin="1"/>
+            </Pad>
+            <Pad>
+              <Location x="21.0" y="15.0"/>
+              <StandardPrimitiveRef id="PAD_SIG"/>
+              <PinRef componentRef="U1" pin="1"/>
+            </Pad>
+            <Features>
+              <Line startX="6.0" startY="15.0" endX="21.0" endY="15.0">
+                <LineDescRef id="TRACE_2MM"/>
+              </Line>
+            </Features>
+          </Set>
+          <Set net="GND" polarity="POSITIVE" padUsage="TOEPRINT">
+            <Pad>
+              <Location x="24.0" y="15.0"/>
+              <StandardPrimitiveRef id="PAD_TH"/>
+              <PinRef componentRef="U1" pin="37"/>
+            </Pad>
+          </Set>
+          <Set net="GND" padUsage="VIA">
+            <Pad>
+              <Location x="24.0" y="15.0"/>
+              <StandardPrimitiveRef id="VIA_PAD"/>
+            </Pad>
+          </Set>
+        </LayerFeature>
+        <LayerFeature layerRef="In1.Cu">
+          <Set net="GND" padUsage="VIA">
+            <Pad>
+              <Location x="24.0" y="15.0"/>
+              <StandardPrimitiveRef id="VIA_PAD"/>
+            </Pad>
+          </Set>
+        </LayerFeature>
+        <LayerFeature layerRef="In2.Cu">
+          <Set net="GND" padUsage="VIA">
+            <Pad>
+              <Location x="24.0" y="15.0"/>
+              <StandardPrimitiveRef id="VIA_PAD"/>
+            </Pad>
+          </Set>
+        </LayerFeature>
+        <LayerFeature layerRef="B.Cu">
+          <Set net="VIN" polarity="POSITIVE">
+            <Pad>
+              <Location x="6.0" y="15.0"/>
+              <StandardPrimitiveRef id="PAD_PTH"/>
+              <PinRef componentRef="J1" pin="1"/>
+            </Pad>
+          </Set>
+          <Set net="GND" padUsage="VIA">
+            <Pad>
+              <Location x="24.0" y="15.0"/>
+              <StandardPrimitiveRef id="VIA_PAD"/>
+            </Pad>
+          </Set>
+          <Set net="GND" polarity="POSITIVE" geometryUsage="PLANE">
+            <Features>
+              <Contour>
+                <Polygon>
+                  <PolyBegin x="2.0" y="2.0"/>
+                  <PolyStepSegment x="38.0" y="2.0"/>
+                  <PolyStepSegment x="38.0" y="28.0"/>
+                  <PolyStepSegment x="2.0" y="28.0"/>
+                </Polygon>
+              </Contour>
+            </Features>
+          </Set>
+        </LayerFeature>
+        <LayerFeature layerRef="DRILL_THRU">
+          <Set net="VIN">
+            <Hole name="J1_1" diameter="1.0" platingStatus="PLATED" x="6.0" y="15.0"/>
+          </Set>
+          <Set net="GND">
+            <Hole name="V_GND" diameter="0.4" platingStatus="VIA" x="24.0" y="15.0"/>
+          </Set>
+        </LayerFeature>
+      </Step>
+    </CadData>
+  </Ecad>
+</IPC-2581>
+"""
+
+
+@pytest.fixture(autouse=True)
+def _clean_pcbnew_shim():
+    """Force pure-Python pcbnew shim so tests verify standalone operation without KiCad."""
+    prev = sys.modules.get("pcbnew")
+    pcbnew_shim.ensure_pcbnew_shim(force=True)
+    try:
+        yield
+    finally:
+        if prev is not None and not getattr(prev, "_is_fabthermsim_shim", False):
+            sys.modules["pcbnew"] = prev
+
+
+@pytest.fixture
+def board_xml(tmp_path: Path) -> Path:
+    path = tmp_path / "sample_board.xml"
+    path.write_text(SAMPLE_4L_IPC2581_XML, encoding="utf-8")
+    return path
+
+
+@pytest.fixture
+def board_zip(tmp_path: Path, board_xml: Path) -> Path:
+    zip_path = tmp_path / "sample_board.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.write(board_xml, arcname="sample_board.xml")
+    return zip_path
+
+
+@pytest.fixture
+def pwl_csv(tmp_path: Path) -> Path:
+    pwl_path = tmp_path / "pulse_pwl.txt"
+    pwl_path.write_text("0.0 1.0\n0.4 4.0\n1.0 4.0\n", encoding="utf-8")
+    return pwl_path
+
+
+def test_package_exports_and_upstream_info():
+    assert fabthermsim.__version__ == "0.1.0"
+    info = api.get_upstream_info()
+    assert info["plugin_version"] == "0.5.3"
+    assert info["pcbnew_shim_active"] is True
+    assert info["capabilities"]["has_numpy"] is True
+    assert info["capabilities"]["has_scipy"] is True
+
+
+def test_api_inspect_xml_and_zip_and_overrides(board_xml: Path, board_zip: Path):
+    summary = api.inspect_board(board_xml)
+    assert summary["command"] == "inspect"
+    assert summary["board"]["width_mm"] == pytest.approx(40.0)
+    assert summary["board"]["height_mm"] == pytest.approx(30.0)
+    assert summary["stackup"]["layer_count"] == 4
+    assert summary["stackup"]["layers"] == ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]
+    assert summary["thermal_pad_eco1"]["present"] is False
+    assert any(c["name"] == "U1.37" for c in summary["thermal_candidates"])
+
+    # Zipped IPC-2581 works identically
+    zip_summary = api.inspect_board(board_zip)
+    assert zip_summary["stackup"]["layer_count"] == 4
+    assert len(zip_summary["footprints"]) == 2
+
+    # Heatsink region injection + stackup override
+    hs_summary = api.inspect_board(
+        board_xml,
+        heatsink_regions=[{"x_mm": 10.0, "y_mm": 5.0, "width_mm": 20.0, "height_mm": 20.0}],
+        stackup_override={"board_thickness_mm": 2.4, "copper_thickness_mm": 0.070},
+    )
+    assert hs_summary["thermal_pad_eco1"]["present"] is True
+    assert hs_summary["thermal_pad_eco1"]["shape_count"] == 1
+    assert hs_summary["stackup"]["total_thickness_mm"] == pytest.approx(2.4, rel=0.05)
+
+
+def test_api_validate_job_valid_and_invalid(board_xml: Path):
+    ok = api.validate_job(
+        board_xml,
+        {
+            "power_pads": [{"name": "U1.37", "power": "2.0"}],
+            "res": 1.0,
+            "steady_state": True,
+        },
+    )
+    assert ok["valid"] is True
+    assert ok["errors"] == []
+
+    bad = api.validate_job(
+        board_xml,
+        {
+            "power_pads": [{"name": "U99.1", "power": "2.0"}],
+            "res": 1.0,
+        },
+    )
+    assert bad["valid"] is False
+    assert len(bad["errors"]) >= 1
+
+    with pytest.raises(ValueError):
+        api.normalize_heatsink_regions([{"x_mm": 0, "y_mm": 0, "width_mm": -1, "height_mm": 5}])
+
+
+def test_api_steady_state_and_heatsink_and_artifacts(board_xml: Path, tmp_path: Path):
+    out_plain = tmp_path / "run_plain"
+    res_plain = api.run_simulation(
+        board_xml,
+        {
+            "power_pads": {"U1.37": 3.0},
+            "steady_state": True,
+            "res": 1.0,
+            "amb": 25.0,
+            "compute_self_rth": True,
+        },
+        out_dir=out_plain,
+        generate_plots=True,
+        generate_html=True,
+    )
+    assert res_plain["status"] == "ok"
+    assert res_plain["temperatures"]["max_c"] > 26.0
+    assert len(res_plain["pad_rth"]) == 1
+    assert res_plain["pad_rth"][0]["rth_self_k_w"] is not None
+    assert Path(res_plain["artifacts"]["summary_json"]).is_file()
+    assert Path(res_plain["artifacts"]["report_html"]).is_file()
+    assert Path(res_plain["artifacts"]["preview_png"]).is_file()
+    assert Path(res_plain["artifacts"]["heatmap_png"]).is_file()
+
+    # Now add a programmatic heatsink region underneath the board
+    out_hs = tmp_path / "run_heatsink"
+    res_hs = api.run_simulation(
+        board_xml,
+        {
+            "power_pads": {"U1.37": 3.0},
+            "steady_state": True,
+            "res": 1.0,
+            "amb": 25.0,
+            "pad_sink_mode": "heatsink",
+            "heatsink_rth_kw": 2.0,
+            "pad_k": 5.0,
+            "pad_th": 0.5,
+            "pad_contact_factor": 0.8,
+        },
+        out_dir=out_hs,
+        generate_plots=False,
+        generate_html=False,
+        heatsink_regions=[{"x_mm": 15.0, "y_mm": -25.0, "width_mm": 18.0, "height_mm": 20.0}],
+    )
+    assert res_hs["status"] == "ok"
+    assert res_hs["heatsink"]["enabled"] is True
+    assert res_hs["heatsink"]["mode"] == "heatsink"
+    assert res_hs["heatsink"]["temp_c"] > 25.0
+    assert res_hs["temperatures"]["max_c"] < res_plain["temperatures"]["max_c"]
+
+
+def test_api_transient_pwl_and_dc_joule_heating(board_xml: Path, pwl_csv: Path, tmp_path: Path):
+    out_tr = tmp_path / "run_transient"
+    res_tr = api.run_simulation(
+        board_xml,
+        {
+            "power_pads": {"U1.37": str(pwl_csv)},
+            "steady_state": False,
+            "time": 1.0,
+            "res": 1.0,
+            "amb": 25.0,
+            "snapshots": True,
+            "snap_count": 2,
+        },
+        out_dir=out_tr,
+        generate_plots=False,
+        generate_html=True,
+    )
+    assert res_tr["status"] == "ok"
+    assert res_tr["solver"]["steady_state"] is False
+    assert res_tr["temperatures"]["max_c"] > 25.0
+    assert Path(res_tr["artifacts"]["report_html"]).is_file()
+
+    # DC current-flow Joule heating from J1.1 -> U1.1 (connected via 2mm VIN trace)
+    out_dc = tmp_path / "run_dc"
+    res_dc = api.run_simulation(
+        board_xml,
+        {
+            "power_pads": {"U1.37": 1.0},
+            "steady_state": True,
+            "res": 0.5,
+            "amb": 25.0,
+            "current_enabled": True,
+            "electro_thermal_coupling": True,
+            "current_flows": [
+                {
+                    "name": "VIN_FEED",
+                    "from": ["J1.1"],
+                    "to": ["U1.1"],
+                    "current_a": 8.0,
+                }
+            ],
+        },
+        out_dir=out_dc,
+        generate_plots=True,
+        generate_html=True,
+    )
+    assert res_dc["status"] == "ok"
+    assert res_dc["electrical"] is not None
+    assert res_dc["electrical"]["total_loss_w"] > 0.0
+    assert Path(res_dc["artifacts"]["joule_map_png"]).is_file()
+    assert Path(res_dc["artifacts"]["current_density_png"]).is_file()
+
+
+def test_api_sweep_and_compare(board_xml: Path, tmp_path: Path):
+    sweep_dir = tmp_path / "sweep"
+    sweep = api.run_parameter_sweep(
+        board_xml,
+        {"power_pads": {"U1.37": 2.0}, "steady_state": True, "res": 1.0},
+        param="h_conv",
+        values=[10.0, 30.0],
+        out_dir=sweep_dir,
+        generate_plots=False,
+    )
+    assert sweep["status"] == "ok"
+    assert sweep["best_value"] == pytest.approx(30.0)
+    assert len(sweep["runs"]) == 2
+    assert (sweep_dir / "sweep_summary.json").is_file()
+
+    cmp_res = api.compare_runs(sweep_dir / "run_000", sweep_dir / "run_001")
+    assert cmp_res["status"] == "ok"
+    assert cmp_res["delta_max_temp_c"] < 0.0
+
+
+def test_cli_commands_and_exit_codes(
+    board_xml: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+):
+    # 1. sync-info
+    rc = cli.main(["sync-info", "--pretty"])
+    assert rc == 0
+    sync_payload = json.loads(capsys.readouterr().out)
+    assert sync_payload["command"] == "sync-info"
+    assert sync_payload["plugin_version"] == "0.5.3"
+
+    # 2. inspect
+    rc = cli.main(["inspect", str(board_xml)])
+    assert rc == 0
+    insp = json.loads(capsys.readouterr().out)
+    assert insp["command"] == "inspect"
+    assert insp["stackup"]["layer_count"] == 4
+
+    # 3. validate (invalid pad -> exit 2)
+    rc = cli.main(["validate", str(board_xml), "--pad", "U99.1=2W"])
+    assert rc == 2
+    val_err = json.loads(capsys.readouterr().out)
+    assert val_err["valid"] is False
+
+    # 4. bad --heatsink-rect syntax -> exit 2
+    rc = cli.main(["run", str(board_xml), "--pad", "U1.37=2W", "--heatsink-rect", "1,2,0,5"])
+    assert rc == 2
+    cli_err = json.loads(capsys.readouterr().out)
+    assert cli_err["status"] == "validation_error"
+
+    # 5. run with --heatsink-rect and --current-flow
+    run_a = tmp_path / "cli_run_a"
+    rc = cli.main(
+        [
+            "run",
+            str(board_xml),
+            "--pad",
+            "U1.37=2.0W",
+            "--current-flow",
+            "J1.1->U1.1:5A",
+            "--heatsink-rect",
+            "15,-25,18,20",
+            "--sink-mode",
+            "heatsink",
+            "--heatsink-rth",
+            "4.0",
+            "--res",
+            "1.0",
+            "--no-plots",
+            "--no-html",
+            "--out",
+            str(run_a),
+        ]
+    )
+    assert rc == 0
+    run_a_json = json.loads(capsys.readouterr().out)
+    assert run_a_json["status"] == "ok"
+    assert run_a_json["heatsink"]["enabled"] is True
+    assert run_a_json["electrical"]["total_loss_w"] > 0.0
+
+    # 6. run with tight limit -> exit 3 (limit_violation)
+    run_b = tmp_path / "cli_run_b"
+    rc = cli.main(
+        [
+            "run",
+            str(board_xml),
+            "--pad",
+            "U1.37=4.0W",
+            "--res",
+            "1.0",
+            "--limit-board",
+            "25.1",
+            "--no-plots",
+            "--no-html",
+            "--out",
+            str(run_b),
+        ]
+    )
+    assert rc == 3
+    run_b_json = json.loads(capsys.readouterr().out)
+    assert run_b_json["status"] == "limit_violation"
+    assert run_b_json["limits_check"]["passed"] is False
+
+    # 7. sweep
+    sweep_out = tmp_path / "cli_sweep"
+    rc = cli.main(
+        [
+            "sweep",
+            str(board_xml),
+            "--pad",
+            "U1.37=2.0W",
+            "--res",
+            "1.0",
+            "--param",
+            "amb",
+            "--values",
+            "20,30",
+            "--out",
+            str(sweep_out),
+        ]
+    )
+    assert rc == 0
+    sweep_json = json.loads(capsys.readouterr().out)
+    assert sweep_json["best_value"] == pytest.approx(20.0)
+
+    # 8. compare
+    rc = cli.main(["compare", str(run_a), str(run_b)])
+    assert rc == 0
+    cmp_json = json.loads(capsys.readouterr().out)
+    assert cmp_json["command"] == "compare"
+    assert "delta_max_temp_c" in cmp_json
+
+    # 9. gui missing wxPython -> exit 1 with install instructions on stderr
+    monkeypatch.setitem(sys.modules, "wx", None)
+    rc = cli.main(["gui"])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "pip install" in captured.err
+
+
+def test_cli_subprocess_without_pcbnew(board_xml: Path):
+    """Run ``python -m fabthermsim inspect`` in a fresh process with ``pcbnew`` blocked."""
+    repo_root = Path(__file__).resolve().parent.parent
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(repo_root / "src")
+    # Pre-block any system pcbnew module before invoking CLI main
+    code = (
+        "import sys; sys.modules['pcbnew'] = None; "
+        "from fabthermsim.cli import main; "
+        f"sys.exit(main(['inspect', {str(board_xml)!r}]))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(proc.stdout)
+    assert payload["command"] == "inspect"
+    assert payload["capabilities"]["pcbnew_shim_active"] if "pcbnew_shim_active" in payload["capabilities"] else True
+    assert payload["stackup"]["layer_count"] == 4

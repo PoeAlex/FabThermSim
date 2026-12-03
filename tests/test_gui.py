@@ -1,0 +1,822 @@
+"""Headless unit tests for ``fabthermsim.gui`` using a pure-Python wx mock."""
+
+from __future__ import annotations
+
+import builtins
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from fabthermsim import gui, pcbnew_shim
+
+
+_GUI_SAMPLE_IPC2581_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<IPC-2581 xmlns="http://webstds.ipc.org/2581" revision="C">
+  <Content roleRef="Owner">
+    <FunctionMode mode="ASSEMBLY"/>
+    <StepRef name="GUI_BOARD"/>
+    <DictionaryLineDesc units="MILLIMETER">
+      <EntryLineDesc id="LINE_1MM">
+        <LineDesc lineWidth="1.0" lineEnd="ROUND"/>
+      </EntryLineDesc>
+    </DictionaryLineDesc>
+    <DictionaryStandard units="MILLIMETER">
+      <EntryStandard id="PAD_TH">
+        <RectCenter width="4.0" height="4.0"/>
+      </EntryStandard>
+      <EntryStandard id="PAD_SIG">
+        <RectCenter width="2.0" height="2.0"/>
+      </EntryStandard>
+    </DictionaryStandard>
+  </Content>
+  <Ecad name="Design">
+    <CadHeader units="MILLIMETER"/>
+    <CadData>
+      <Layer name="F.Cu" layerFunction="CONDUCTOR" polarity="POSITIVE" side="TOP"/>
+      <Layer name="DIEL_1" layerFunction="DIELPREG" polarity="POSITIVE" side="INTERNAL"/>
+      <Layer name="In1.Cu" layerFunction="CONDUCTOR" polarity="POSITIVE" side="INTERNAL"/>
+      <Layer name="DIEL_2" layerFunction="DIELCORE" polarity="POSITIVE" side="INTERNAL"/>
+      <Layer name="In2.Cu" layerFunction="CONDUCTOR" polarity="POSITIVE" side="INTERNAL"/>
+      <Layer name="DIEL_3" layerFunction="DIELPREG" polarity="POSITIVE" side="INTERNAL"/>
+      <Layer name="B.Cu" layerFunction="CONDUCTOR" polarity="POSITIVE" side="BOTTOM"/>
+      <Stackup name="Stack4L" overallThickness="1.60" whereMeasured="METAL">
+        <StackupGroup name="Core" thickness="1.60">
+          <StackupLayer layerOrGroupRef="F.Cu" thickness="0.035" sequence="1"/>
+          <StackupLayer layerOrGroupRef="DIEL_1" thickness="0.200" sequence="2"/>
+          <StackupLayer layerOrGroupRef="In1.Cu" thickness="0.035" sequence="3"/>
+          <StackupLayer layerOrGroupRef="DIEL_2" thickness="1.060" sequence="4"/>
+          <StackupLayer layerOrGroupRef="In2.Cu" thickness="0.035" sequence="5"/>
+          <StackupLayer layerOrGroupRef="DIEL_3" thickness="0.200" sequence="6"/>
+          <StackupLayer layerOrGroupRef="B.Cu" thickness="0.035" sequence="7"/>
+        </StackupGroup>
+      </Stackup>
+      <Step name="GUI_BOARD" type="BOARD">
+        <Profile>
+          <Contour>
+            <Polygon>
+              <PolyBegin x="0.0" y="0.0"/>
+              <PolyStepSegment x="40.0" y="0.0"/>
+              <PolyStepSegment x="40.0" y="30.0"/>
+              <PolyStepSegment x="0.0" y="30.0"/>
+            </Polygon>
+          </Contour>
+        </Profile>
+        <Component refDes="U1" packageRef="QFN" layerRef="F.Cu" mountType="SMT">
+          <Location x="24.0" y="15.0"/>
+        </Component>
+        <Component refDes="J1" packageRef="HDR" layerRef="F.Cu" mountType="THMT">
+          <Location x="6.0" y="15.0"/>
+        </Component>
+        <LogicalNet name="VIN">
+          <PinRef componentRef="J1" pin="1"/>
+          <PinRef componentRef="U1" pin="1"/>
+        </LogicalNet>
+        <LogicalNet name="GND">
+          <PinRef componentRef="U1" pin="37"/>
+        </LogicalNet>
+        <LayerFeature layerRef="F.Cu">
+          <Set net="VIN" polarity="POSITIVE">
+            <Pad>
+              <Location x="6.0" y="15.0"/>
+              <StandardPrimitiveRef id="PAD_SIG"/>
+              <PinRef componentRef="J1" pin="1"/>
+            </Pad>
+            <Pad>
+              <Location x="21.0" y="15.0"/>
+              <StandardPrimitiveRef id="PAD_SIG"/>
+              <PinRef componentRef="U1" pin="1"/>
+            </Pad>
+            <Features>
+              <Line startX="6.0" startY="15.0" endX="21.0" endY="15.0">
+                <LineDescRef id="LINE_1MM"/>
+              </Line>
+            </Features>
+          </Set>
+          <Set net="GND" polarity="POSITIVE">
+            <Pad>
+              <Location x="24.0" y="15.0"/>
+              <StandardPrimitiveRef id="PAD_TH"/>
+              <PinRef componentRef="U1" pin="37"/>
+            </Pad>
+          </Set>
+        </LayerFeature>
+        <LayerFeature layerRef="B.Cu">
+          <Set net="GND" polarity="POSITIVE" geometryUsage="PLANE">
+            <Features>
+              <Contour>
+                <Polygon>
+                  <PolyBegin x="2.0" y="2.0"/>
+                  <PolyStepSegment x="38.0" y="2.0"/>
+                  <PolyStepSegment x="38.0" y="28.0"/>
+                  <PolyStepSegment x="2.0" y="28.0"/>
+                </Polygon>
+              </Contour>
+            </Features>
+          </Set>
+        </LayerFeature>
+      </Step>
+    </CadData>
+  </Ecad>
+</IPC-2581>
+"""
+
+
+class _FakeFont:
+    def SetWeight(self, weight: int) -> None:
+        self._weight = weight
+
+    def GetWeight(self) -> int:
+        return getattr(self, "_weight", 0)
+
+
+class _FakeWindow:
+    def __init__(self, parent=None, **kwargs) -> None:
+        self.parent = parent
+        self._shown = True
+        self._enabled = True
+        self._tooltip = ""
+        self._size = kwargs.get("size", (-1, -1))
+        self._min_size = (-1, -1)
+        self._handlers = {}
+
+    def SetSizer(self, sizer) -> None:
+        self._sizer = sizer
+
+    def Layout(self) -> None:
+        pass
+
+    def Fit(self) -> None:
+        pass
+
+    def Center(self) -> None:
+        pass
+
+    def SetSize(self, size) -> None:
+        self._size = tuple(size)
+
+    def SetMinSize(self, size) -> None:
+        self._min_size = tuple(size)
+
+    def GetSize(self):
+        return self._size
+
+    def GetClientSize(self):
+        return SimpleNamespace(GetWidth=lambda: 760, GetHeight=lambda: 560)
+
+    def Show(self, show: bool = True) -> bool:
+        self._shown = bool(show)
+        return True
+
+    def IsShown(self) -> bool:
+        return self._shown
+
+    def Raise(self) -> None:
+        pass
+
+    def Enable(self, enable: bool = True) -> None:
+        self._enabled = bool(enable)
+
+    def IsEnabled(self) -> bool:
+        return self._enabled
+
+    def SetToolTip(self, tip: str) -> None:
+        self._tooltip = str(tip or "")
+
+    def GetFont(self) -> _FakeFont:
+        return _FakeFont()
+
+    def SetFont(self, font) -> None:
+        pass
+
+    def Bind(self, event, handler, source=None) -> None:
+        self._handlers[(event, id(source) if source is not None else None)] = handler
+
+    def Close(self) -> None:
+        self.Destroy()
+
+    def Destroy(self) -> None:
+        self._destroyed = True
+
+
+class _FakeSizer:
+    def __init__(self, orient: int = 0) -> None:
+        self.orient = orient
+        self.items = []
+
+    def Add(self, *args, **kwargs) -> None:
+        self.items.append((args, kwargs))
+
+    def AddStretchSpacer(self, *args, **kwargs) -> None:
+        pass
+
+    def ShowItems(self, show: bool = True) -> None:
+        pass
+
+    def Layout(self) -> None:
+        pass
+
+
+class _FakeStaticBoxSizer(_FakeSizer):
+    def __init__(self, orient: int, parent, label: str = "") -> None:
+        super().__init__(orient)
+        self._static_box = parent
+        self.label = label
+
+    def GetStaticBox(self):
+        return self._static_box
+
+
+class _FakeDialog(_FakeWindow):
+    def __init__(self, parent=None, title: str = "", style: int = 0, **kwargs) -> None:
+        super().__init__(parent, **kwargs)
+        self.title = title
+        self._modal_result = None
+
+    def ShowModal(self) -> int:
+        return _FakeWx.ID_OK
+
+    def EndModal(self, code: int) -> None:
+        self._modal_result = code
+
+    def PopupMenu(self, menu) -> None:
+        pass
+
+
+class _FakeFrame(_FakeWindow):
+    def __init__(self, parent=None, title: str = "", size=(760, 560), **kwargs) -> None:
+        super().__init__(parent, size=size, **kwargs)
+        self.title = title
+        self.status_text = ""
+        self.menubar = None
+
+    def CreateStatusBar(self) -> None:
+        pass
+
+    def SetStatusText(self, text: str) -> None:
+        self.status_text = str(text)
+
+    def SetMenuBar(self, menubar) -> None:
+        self.menubar = menubar
+
+
+class _FakeStaticText(_FakeWindow):
+    def __init__(self, parent, label: str = "", size=None, **kwargs) -> None:
+        super().__init__(parent, **kwargs)
+        self._label = str(label)
+
+    def SetLabel(self, label: str) -> None:
+        self._label = str(label)
+
+    def GetLabel(self) -> str:
+        return self._label
+
+    def Wrap(self, width: int) -> None:
+        self._wrap_width = int(width)
+
+
+class _FakeTextCtrl(_FakeWindow):
+    def __init__(self, parent, value: str = "", style: int = 0, **kwargs) -> None:
+        super().__init__(parent, **kwargs)
+        self._value = str(value)
+
+    def GetValue(self) -> str:
+        return self._value
+
+    def SetValue(self, value: str) -> None:
+        self._value = str(value)
+
+    def AppendText(self, text: str) -> None:
+        self._value += str(text)
+
+
+class _FakeChoice(_FakeWindow):
+    def __init__(self, parent, choices=None, **kwargs) -> None:
+        super().__init__(parent, **kwargs)
+        self._choices = list(choices or [])
+        self._selection = 0 if self._choices else -1
+
+    def SetSelection(self, idx: int) -> None:
+        self._selection = int(idx)
+
+    def GetSelection(self) -> int:
+        return self._selection
+
+    def GetStringSelection(self) -> str:
+        if 0 <= self._selection < len(self._choices):
+            return self._choices[self._selection]
+        return ""
+
+
+class _FakeListCtrl(_FakeWindow):
+    def __init__(self, parent, style: int = 0, **kwargs) -> None:
+        super().__init__(parent, **kwargs)
+        self._columns = []
+        self._items = []
+        self._selected = []
+
+    def InsertColumn(self, idx: int, heading: str, width: int = -1) -> None:
+        while len(self._columns) <= idx:
+            self._columns.append("")
+        self._columns[idx] = heading
+
+    def DeleteAllItems(self) -> None:
+        self._items = []
+        self._selected = []
+
+    def InsertItem(self, idx: int, text: str) -> int:
+        row = ["" for _ in range(max(1, len(self._columns)))]
+        row[0] = str(text)
+        self._items.insert(idx, row)
+        return idx
+
+    def SetItem(self, idx: int, col: int, text: str) -> None:
+        while idx >= len(self._items):
+            self._items.append(["" for _ in range(max(1, len(self._columns)))])
+        row = self._items[idx]
+        while len(row) <= col:
+            row.append("")
+        row[col] = str(text)
+
+    def Select(self, idx: int, on: bool = True) -> None:
+        idx = int(idx)
+        if on and idx not in self._selected:
+            self._selected.append(idx)
+            self._selected.sort()
+        elif not on and idx in self._selected:
+            self._selected.remove(idx)
+
+    def GetFirstSelected(self) -> int:
+        return self._selected[0] if self._selected else -1
+
+    def GetNextItem(self, item: int, flags: int = 0, state: int = 0) -> int:
+        later = [idx for idx in self._selected if idx > item]
+        return later[0] if later else -1
+
+
+class _FakeSpinDouble(_FakeWindow):
+    def __init__(self, parent, value: str = "", min: float = 0.0, max: float = 100.0, **kwargs) -> None:
+        super().__init__(parent, **kwargs)
+        self._value = float(value) if value else float(min)
+
+    def GetValue(self) -> float:
+        return self._value
+
+    def SetValue(self, value: float) -> None:
+        self._value = float(value)
+
+    def SetDigits(self, digits: int) -> None:
+        pass
+
+
+class _FakeSpin(_FakeWindow):
+    def __init__(self, parent, value: str = "", min: int = 0, max: int = 100, **kwargs) -> None:
+        super().__init__(parent, **kwargs)
+        self._value = int(value) if value else int(min)
+
+    def GetValue(self) -> int:
+        return self._value
+
+    def SetValue(self, value: int) -> None:
+        self._value = int(value)
+
+
+class _FakeCheckBox(_FakeWindow):
+    def __init__(self, parent, label: str = "") -> None:
+        super().__init__(parent)
+        self.label = label
+        self._value = False
+
+    def GetValue(self) -> bool:
+        return self._value
+
+    def SetValue(self, value: bool) -> None:
+        self._value = bool(value)
+
+
+class _FakeButton(_FakeWindow):
+    def __init__(self, parent, id=None, label: str = "") -> None:
+        super().__init__(parent)
+        self.label = label
+
+    def SetLabel(self, label: str) -> None:
+        self.label = label
+
+    def SetDefault(self) -> None:
+        pass
+
+
+class _FakeNotebook(_FakeWindow):
+    def __init__(self, parent, **kwargs) -> None:
+        super().__init__(parent, **kwargs)
+        self.pages = []
+
+    def AddPage(self, page, caption: str) -> None:
+        self.pages.append((page, caption))
+
+
+class _FakeCollapsiblePane(_FakeWindow):
+    def __init__(self, parent, label: str = "", **kwargs) -> None:
+        super().__init__(parent, **kwargs)
+        self.label = label
+        self._pane = _FakeWindow(parent)
+        self._expanded = False
+
+    def GetPane(self):
+        return self._pane
+
+    def Expand(self) -> None:
+        self._expanded = True
+
+    def Collapse(self, collapse: bool = True) -> None:
+        self._expanded = not bool(collapse)
+
+
+class _FakeMenu:
+    def __init__(self) -> None:
+        self.items = []
+
+    def Append(self, item_id, label: str):
+        item = SimpleNamespace(id=item_id, label=label)
+        self.items.append(item)
+        return item
+
+    def AppendSeparator(self) -> None:
+        pass
+
+    def Destroy(self) -> None:
+        pass
+
+
+class _FakeMenuBar:
+    def __init__(self) -> None:
+        self.menus = []
+
+    def Append(self, menu, title: str) -> None:
+        self.menus.append((menu, title))
+
+
+class _FakeTimer:
+    def __init__(self, owner=None) -> None:
+        self.owner = owner
+        self.running = False
+
+    def StartOnce(self, ms: int) -> None:
+        self.running = True
+
+    def Stop(self) -> None:
+        self.running = False
+
+    def IsRunning(self) -> bool:
+        return self.running
+
+
+class _FakeApp:
+    def __init__(self, redirect: bool = False) -> None:
+        self.redirect = redirect
+        self.mainloop_entered = False
+        _FakeWx._active_app = self
+
+    def MainLoop(self) -> None:
+        self.mainloop_entered = True
+
+    def Yield(self) -> None:
+        pass
+
+
+class _FakeWxAdv:
+    class HyperlinkCtrl(_FakeWindow):
+        def __init__(self, parent, id=-1, label: str = "", url: str = "", **kwargs) -> None:
+            super().__init__(parent, **kwargs)
+            self.label = label
+            self.url = url
+
+
+class _FakeWx:
+    ID_OK = 5100
+    ID_CANCEL = 5101
+    ID_ANY = -1
+    ID_OPEN = 5102
+    ID_EXIT = 5103
+    ID_ABOUT = 5104
+
+    VERTICAL = 1
+    HORIZONTAL = 0
+    ALL = 0x0F
+    EXPAND = 0x01
+    RIGHT = 0x02
+    LEFT = 0x04
+    TOP = 0x08
+    BOTTOM = 0x10
+    ALIGN_CENTER_VERTICAL = 0x20
+    ALIGN_RIGHT = 0x40
+    TE_MULTILINE = 0x01
+    TE_READONLY = 0x02
+    TE_DONTWRAP = 0x04
+    LC_REPORT = 0x4000
+    LIST_NEXT_ALL = 0
+    LIST_STATE_SELECTED = 1
+    DEFAULT_DIALOG_STYLE = 0x10000
+    RESIZE_BORDER = 0x20000
+    FD_OPEN = 0x01
+    FD_FILE_MUST_EXIST = 0x02
+    FD_SAVE = 0x04
+    FD_OVERWRITE_PROMPT = 0x08
+    DD_DEFAULT_STYLE = 0
+    SP_ARROW_KEYS = 0x1000
+    SP_WRAP = 0x2000
+    LI_HORIZONTAL = 0
+    FONTWEIGHT_BOLD = 92
+    PD_CAN_ABORT = 0x01
+    PD_APP_MODAL = 0x02
+    PD_REMAINING_TIME = 0x04
+    PD_AUTO_HIDE = 0x08
+
+    EVT_BUTTON = "EVT_BUTTON"
+    EVT_CHECKBOX = "EVT_CHECKBOX"
+    EVT_CHOICE = "EVT_CHOICE"
+    EVT_CLOSE = "EVT_CLOSE"
+    EVT_LIST_ITEM_SELECTED = "EVT_LIST_ITEM_SELECTED"
+    EVT_LIST_ITEM_ACTIVATED = "EVT_LIST_ITEM_ACTIVATED"
+    EVT_MENU = "EVT_MENU"
+    EVT_COLLAPSIBLEPANE_CHANGED = "EVT_COLLAPSIBLEPANE_CHANGED"
+    EVT_SPINCTRL = "EVT_SPINCTRL"
+    EVT_SPINCTRLDOUBLE = "EVT_SPINCTRLDOUBLE"
+    EVT_TEXT = "EVT_TEXT"
+    EVT_TIMER = "EVT_TIMER"
+
+    adv = _FakeWxAdv
+    _active_app = None
+    messages: list[tuple[str, str]] = []
+
+    App = _FakeApp
+    Frame = _FakeFrame
+    Dialog = _FakeDialog
+    Window = _FakeWindow
+    Panel = _FakeWindow
+    Notebook = _FakeNotebook
+    CollapsiblePane = _FakeCollapsiblePane
+    BoxSizer = _FakeSizer
+    StaticBoxSizer = _FakeStaticBoxSizer
+    Sizer = _FakeSizer
+    StaticText = _FakeStaticText
+    StaticLine = _FakeWindow
+    TextCtrl = _FakeTextCtrl
+    Choice = _FakeChoice
+    ListCtrl = _FakeListCtrl
+    SpinCtrl = _FakeSpin
+    SpinCtrlDouble = _FakeSpinDouble
+    CheckBox = _FakeCheckBox
+    Button = _FakeButton
+    Menu = _FakeMenu
+    MenuBar = _FakeMenuBar
+    Timer = _FakeTimer
+
+    class TextEntryDialog(_FakeDialog):
+        def __init__(self, parent, message="", caption="", value="") -> None:
+            super().__init__(parent, title=caption)
+            self._value = value
+
+        def GetValue(self) -> str:
+            return self._value
+
+    class DirDialog(_FakeDialog):
+        def __init__(self, parent, message="", defaultPath="", style=0) -> None:
+            super().__init__(parent, title=message)
+            self._path = defaultPath
+
+        def GetPath(self) -> str:
+            return self._path
+
+    class FileDialog(_FakeDialog):
+        next_path = ""
+        next_modal = 5101
+
+        def __init__(self, parent, message="", defaultDir="", wildcard="", style=0, **kwargs) -> None:
+            super().__init__(parent, title=message)
+
+        def ShowModal(self) -> int:
+            return _FakeWx.FileDialog.next_modal
+
+        def GetPath(self) -> str:
+            return _FakeWx.FileDialog.next_path
+
+    class ProgressDialog(_FakeDialog):
+        def __init__(self, title, message, maximum=100, parent=None, style=0) -> None:
+            super().__init__(parent, title=title)
+
+        def Update(self, value, newmsg=""):
+            return (True, False)
+
+    class StandardPaths:
+        @staticmethod
+        def Get():
+            return SimpleNamespace(GetUserConfigDir=lambda: "/tmp/fabthermsim_wx_cfg")
+
+    @staticmethod
+    def GetApp():
+        return _FakeWx._active_app
+
+    @staticmethod
+    def GetActiveWindow():
+        return None
+
+    @staticmethod
+    def GetTopLevelWindows():
+        return []
+
+    @staticmethod
+    def CallAfter(func, *args, **kwargs) -> None:
+        func(*args, **kwargs)
+
+    @staticmethod
+    def MessageBox(message: str, caption: str = "", style: int = 0) -> None:
+        _FakeWx.messages.append((caption, str(message)))
+
+
+@pytest.fixture
+def fake_wx(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> _FakeWx:
+    """Install ``_FakeWx`` cleanly for a test and restore module state afterward."""
+    _FakeWx._active_app = None
+    _FakeWx.messages = []
+    _FakeWx.FileDialog.next_path = ""
+    _FakeWx.FileDialog.next_modal = _FakeWx.ID_CANCEL
+
+    fake = _FakeWx()
+    fake.StandardPaths = type(
+        "StandardPaths",
+        (),
+        {"Get": staticmethod(lambda: SimpleNamespace(GetUserConfigDir=lambda: str(tmp_path / "cfg")))},
+    )
+    monkeypatch.setitem(sys.modules, "wx", fake)
+    monkeypatch.setitem(sys.modules, "wx.adv", _FakeWxAdv)
+    # Force reload of upstream gui_dialogs/thermal_plugin against fake wx if previously imported
+    for mod_name in ("KiCad_Thermal_Sim.gui_dialogs", "KiCad_Thermal_Sim.thermal_plugin"):
+        sys.modules.pop(mod_name, None)
+
+    prev_pcbnew = sys.modules.get("pcbnew")
+    pcbnew_shim.ensure_pcbnew_shim(force=True)
+    try:
+        yield fake
+    finally:
+        for mod_name in ("KiCad_Thermal_Sim.gui_dialogs", "KiCad_Thermal_Sim.thermal_plugin"):
+            sys.modules.pop(mod_name, None)
+        if prev_pcbnew is not None and not getattr(prev_pcbnew, "_is_fabthermsim_shim", False):
+            sys.modules["pcbnew"] = prev_pcbnew
+
+
+@pytest.fixture
+def gui_board_xml(tmp_path: Path) -> Path:
+    path = tmp_path / "gui_board.xml"
+    path.write_text(_GUI_SAMPLE_IPC2581_XML, encoding="utf-8")
+    return path
+
+
+def test_missing_wxpython_graceful_fallback(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    real_import = builtins.__import__
+
+    def _block_wx(name, *args, **kwargs):
+        if name == "wx" or name.startswith("wx."):
+            raise ImportError("No module named 'wx'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.delitem(sys.modules, "wx", raising=False)
+    monkeypatch.setattr(builtins, "__import__", _block_wx)
+
+    rc = gui.launch_gui()
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "pip install 'fabthermsim[gui]'" in captured.err
+
+
+def test_controller_load_heatsink_and_upstream_settings_dialog(
+    fake_wx: _FakeWx, gui_board_xml: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    ctrl = gui.StandaloneThermalController(wx_module=fake_wx)
+    summary = ctrl.load_file(gui_board_xml)
+
+    assert summary["layer_count"] == 4
+    assert summary["layers"] == ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]
+    assert summary["component_count"] == 2
+    assert summary["pad_count"] >= 3
+    assert summary["net_count"] >= 2
+    assert summary["zone_count"] == 1
+    assert summary["native_eco1_count"] == 0
+    assert summary["custom_heatsink_count"] == 0
+    assert "F.Cu" in ctrl.stackup_details
+
+    # Add programmatic heatsink region (for IPC-2581 without Eco1)
+    hs_summary = ctrl.set_heatsink_regions([(10.0, -25.0, 20.0, 20.0)])
+    assert hs_summary["custom_heatsink_count"] == 1
+    assert hs_summary["total_eco1_count"] == 1
+
+    # Open upstream SettingsDialog and verify settings + preflight + selection provider
+    dlg = ctrl.open_settings_dialog()
+    assert dlg is not None
+    assert dlg.chk_heatsink.GetValue() is True
+
+    # Set a manual power pad from board_pads (matching PadPickerDialog output) and verify preflight passes
+    u1_37_desc = next(p for p in ctrl.board_pads if "U1-37" in p["name"])
+    u1_37_desc = dict(u1_37_desc)
+    u1_37_desc["power"] = "2.0"
+    dlg.power_pads = [u1_37_desc]
+    dlg._power_pads_edited = True
+    out_dir = tmp_path / "gui_out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dlg.output_dir_input.SetValue(str(out_dir))
+    values = dlg.get_values()
+    assert values is not None
+    assert values["use_heatsink"] is True
+
+    preflight_res = dlg.preflight_callback(values)
+    assert preflight_res.ready is True, preflight_res.errors
+
+    # Verify selection_provider invokes PadPickerDialog and returns selected pads
+    monkeypatch.setattr(
+        ctrl._gui_dialogs_mod.PadPickerDialog,
+        "get_selected_pads",
+        lambda self: [dict(ctrl.board_pads[0])],
+    )
+    picked = dlg.selection_provider()
+    assert len(picked) == 1
+
+    # Verify run_callback invokes plugin._run_simulation with resolved focus pads
+    called = {}
+
+    def _spy_run(board, copper_ids, layer_names, bbox, pads_list, settings, stack_info, pad_names, **kw):
+        called["board"] = board
+        called["settings"] = settings
+        called["focus_pads"] = kw.get("focus_pads")
+
+    monkeypatch.setattr(ctrl.plugin, "_run_simulation", _spy_run)
+    dlg.run_callback(values)
+    assert called["board"] is ctrl.board
+    assert len(called["focus_pads"]) == 1
+
+    dlg.close_callback()
+    assert ctrl.plugin.settings_dialog is None
+
+
+def test_heatsink_regions_dialog_and_main_frame(fake_wx: _FakeWx, gui_board_xml: Path):
+    ctrl = gui.StandaloneThermalController(wx_module=fake_wx)
+    ctrl.load_file(gui_board_xml)
+
+    # Test HeatsinkRegionsDialog directly
+    HsDialog = gui.create_heatsink_regions_dialog_class(fake_wx)
+    hs_dlg = HsDialog(
+        None,
+        initial_regions=[],
+        board_bbox_mm=(0.0, -30.0, 40.0, 30.0),
+        native_eco1_count=0,
+    )
+    hs_dlg.txt_x.SetValue("5.0")
+    hs_dlg.txt_y.SetValue("-20.0")
+    hs_dlg.txt_w.SetValue("15.0")
+    hs_dlg.txt_h.SetValue("10.0")
+    hs_dlg._on_add_region(None)
+    assert len(hs_dlg.get_regions()) == 1
+
+    # Invalid region triggers error MessageBox instead of appending
+    hs_dlg.txt_w.SetValue("-2.0")
+    hs_dlg._on_add_region(None)
+    assert len(hs_dlg.get_regions()) == 1
+    assert any("Invalid Heatsink Region" in cap for cap, _ in fake_wx.messages)
+
+    hs_dlg._on_full_board_preset(None)
+    assert len(hs_dlg.get_regions()) == 2
+    hs_dlg.region_list.Select(0, True)
+    hs_dlg._on_remove_selected(None)
+    assert len(hs_dlg.get_regions()) == 1
+    hs_dlg._on_clear_all(None)
+    assert hs_dlg.get_regions() == []
+
+    # Test FabThermSimFrame + launch_gui flow
+    rc = gui.launch_gui(
+        board_path=gui_board_xml,
+        heatsink_regions=[{"x_mm": 12.0, "y_mm": -22.0, "width_mm": 16.0, "height_mm": 16.0}],
+        wx_module=fake_wx,
+        start_mainloop=True,
+    )
+    assert rc == 0
+    assert fake_wx.GetApp().mainloop_entered is True
+
+    FrameCls = gui.create_main_frame_class(fake_wx)
+    frame = FrameCls(ctrl)
+    assert frame.btn_heatsink.IsEnabled() is True
+    assert frame.btn_configure.IsEnabled() is True
+    assert "gui_board.xml" in frame.lbl_dimensions.GetLabel()
+
+    # Test File -> Open dialog flow
+    _FakeWx.FileDialog.next_path = str(gui_board_xml)
+    _FakeWx.FileDialog.next_modal = _FakeWx.ID_OK
+    frame._on_open_file(None)
+    assert ctrl.board_summary["custom_heatsink_count"] == 0
+    assert "No User.Eco1" in frame.lbl_heatsink_hint.GetLabel()
+
+    frame._on_about(None)
+    assert any("About FabThermSim" in cap for cap, _ in fake_wx.messages)
+    frame._on_close(None)

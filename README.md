@@ -45,11 +45,18 @@ pip install -e ".[dev]"
 # Inspect an IPC-2581 board (layers, stackup, components, pads, nets)
 fabthermsim inspect board.xml
 
-# Run a steady-state thermal simulation
-fabthermsim run board.xml --pad U1.37=2.5W --out ./results
+# Check bundled upstream ThermalSim version and native C++/OpenMP status
+fabthermsim sync-info
 
-# Run with an explicit heatsink rectangle (x,y,w,h in mm)
-fabthermsim run board.xml --pad U1.37=2.5W --heatsink-rect 10,10,20,20 --out ./results
+# Run a steady-state thermal simulation
+fabthermsim run board.xml --steady-state --pad U1.37=2.5W --out ./results
+
+# Run with an explicit heatsink rectangle (x,y,w,h in KiCad Y-down mm)
+fabthermsim run board.xml --steady-state --pad U1.37=2.5W \
+  --use-heatsink --heatsink-rect 10,10,20,20 --out ./results
+
+# Run a DC current-flow Joule heating simulation
+fabthermsim run board.xml --steady-state --current-flow "J1.1->U1.1,U1.2:12A" --out ./results
 
 # Launch the standalone desktop GUI
 fabthermsim-gui board.xml

@@ -1,0 +1,1027 @@
+"""Standalone wxPython desktop application for FabThermSim.
+
+Reuses upstream ``KiCad_Thermal_Sim.gui_dialogs.SettingsDialog``,
+``PadPickerDialog``, and ``ThermalPlugin`` simulation/preview/report workflows
+while adding a standalone IPC-2581 file loader, board & stackup summary view,
+and an interactive "Define Heatsink Region(s)" dialog for IPC-2581 boards
+without a ``User.Eco1`` thermal-pad layer.
+
+``wxPython`` is an optional dependency; importing this module in CLI-only
+environments succeeds without ``wx`` installed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import sys
+import traceback
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from . import api, upstream_bridge
+from .ipc2581 import IPC2581Document, parse_ipc2581
+
+
+WX_INSTALL_MESSAGE = (
+    "wxPython is required for the FabThermSim desktop GUI.\n"
+    "Install it with:\n"
+    "  pip install 'fabthermsim[gui]'\n"
+    "or:\n"
+    "  pip install wxPython"
+)
+
+
+def _import_wx(wx_module: Optional[Any] = None) -> Optional[Any]:
+    """Return the active ``wx`` module or ``None`` if ``wxPython`` is unavailable."""
+    if wx_module is not None:
+        return wx_module
+    try:
+        import wx  # type: ignore[import-not-found]
+
+        return wx
+    except ImportError:
+        return None
+
+
+def _count_eco1_drawings(board: Any, eco1_layer_id: Optional[int]) -> int:
+    """Count graphic drawings on ``User.Eco1`` on ``board``."""
+    if eco1_layer_id is None:
+        return 0
+    try:
+        drawings = list(board.GetDrawings() if hasattr(board, "GetDrawings") else [])
+    except Exception:
+        return 0
+    count = 0
+    for item in drawings:
+        try:
+            if int(item.GetLayer()) == int(eco1_layer_id):
+                count += 1
+        except Exception:
+            continue
+    return count
+
+
+def _count_board_zones(board: Any) -> int:
+    """Return the number of non-keepout copper zones on ``board``."""
+    try:
+        zones = list(board.Zones() if hasattr(board, "Zones") else board.GetZones())
+    except Exception:
+        return 0
+    total = 0
+    for zone in zones:
+        try:
+            if getattr(zone, "GetIsRuleArea", lambda: False)():
+                continue
+            if getattr(zone, "GetIsKeepout", lambda: False)():
+                continue
+            total += 1
+        except Exception:
+            continue
+    return total
+
+
+class StandaloneThermalController:
+    """Controller bridging an IPC-2581 board with upstream ``ThermalPlugin`` and dialogs.
+
+    Parameters
+    ----------
+    wx_module : module, optional
+        Optional ``wx`` module override (primarily for headless testing).
+    """
+
+    def __init__(self, wx_module: Optional[Any] = None) -> None:
+        self.wx = _import_wx(wx_module)
+        if self.wx is None:
+            raise ImportError(WX_INSTALL_MESSAGE)
+
+        # Ensure upstream modules load in GUI mode with pure-Python pcbnew_shim
+        # so KiCad's C++ ActionPlugin/wx image-handler globals are never touched.
+        os.environ["THERMALSIM_HEADLESS"] = "0"
+        if wx_module is not None and "wx" not in sys.modules:
+            sys.modules["wx"] = wx_module
+
+        upstream_bridge.init_upstream(headless=False, force_shim=True)
+        self._thermal_plugin_mod = upstream_bridge.get_thermal_plugin()
+        self._gui_dialogs_mod = upstream_bridge.get_gui_dialogs()
+        self._stackup_parser_mod = upstream_bridge.get_stackup_parser()
+        self._sim_core_mod = upstream_bridge.get_simulation_core()
+
+        self.plugin = self._thermal_plugin_mod.ThermalPlugin()
+        self.plugin.defaults()
+
+        self.board_path: Optional[str] = None
+        self.document: Optional[IPC2581Document] = None
+        self.board: Optional[Any] = None
+        self.heatsink_regions: List[Dict[str, float]] = []
+        self.stackup_override: Optional[Dict[str, Any]] = None
+
+        self.copper_ids: List[int] = []
+        self.layer_names: List[str] = []
+        self.stack_info: Dict[str, Any] = {}
+        self.stackup_details: str = ""
+        self.bbox: Any = None
+        self.suggested_res: float = 0.5
+        self.board_pads: List[Dict[str, Any]] = []
+        self.board_summary: Dict[str, Any] = {}
+        self.host_window: Optional[Any] = None
+
+    def _clear_plugin_caches(self) -> None:
+        """Reset upstream solver/geometry caches when board or heatsink changes."""
+        for attr in ("operator_cache", "factorization_cache", "electrical_cache"):
+            cache = getattr(self.plugin, attr, None)
+            if cache is not None and hasattr(cache, "clear"):
+                cache.clear()
+        gcache = getattr(self.plugin, "geometry_cache", None)
+        if gcache is not None:
+            gcache.key = None
+            gcache.value = None
+
+    def _refresh_board_metadata(self) -> None:
+        """Extract stackup, pads, bounding box, and summary metadata from ``self.board``."""
+        if self.board is None:
+            return
+        board = self.board
+        copper_ids, layer_names = self.plugin._detect_copper_layers(board)
+        stack_info = self._stackup_parser_mod.parse_stackup_from_board_file(board)
+
+        copper_ids_stack = (
+            stack_info.get("copper_ids") if isinstance(stack_info, dict) else None
+        )
+        detected_names = dict(zip(copper_ids, layer_names))
+        valid_stack_ids = [
+            lid for lid in (copper_ids_stack or []) if lid in detected_names
+        ]
+        if len(valid_stack_ids) >= 2:
+            copper_ids = valid_stack_ids
+            layer_names = [detected_names[lid] for lid in copper_ids]
+
+        try:
+            bbox = board.GetBoundingBox()
+        except Exception:
+            bbox = board.ComputeBoundingBox(True)
+
+        w_mm = float(bbox.GetWidth()) * 1e-6
+        h_mm = float(bbox.GetHeight()) * 1e-6
+        x_min_mm = float(bbox.GetX()) * 1e-6
+        y_min_mm = float(bbox.GetY()) * 1e-6
+        suggested_res = self.plugin._calculate_suggested_resolution(
+            w_mm, h_mm, len(copper_ids)
+        )
+
+        self.copper_ids = copper_ids
+        self.layer_names = layer_names
+        self.stack_info = stack_info if isinstance(stack_info, dict) else {}
+        self.stackup_details = (
+            self._stackup_parser_mod.format_stackup_report_um(self.stack_info)
+            if self.stack_info
+            else ""
+        )
+        self.bbox = bbox
+        self.suggested_res = float(suggested_res)
+
+        self.plugin.board = board
+        self.plugin.copper_ids = copper_ids
+        self.plugin.bbox = bbox
+        self.plugin.stack_info = self.stack_info
+        self.plugin.pads_list = []
+        self.plugin.last_zone_refill_s = 0.0
+
+        self.board_pads = self.plugin._collect_board_pad_descriptors(board)
+
+        footprints = list(
+            board.Footprints() if hasattr(board, "Footprints") else board.GetFootprints()
+        )
+        nets = {
+            str(p.get("net_name", "")).strip()
+            for p in self.board_pads
+            if str(p.get("net_name", "")).strip()
+        }
+        pcb_mod = upstream_bridge.ensure_pcbnew_shim()
+        eco1_id = getattr(pcb_mod, "Eco1_User", None)
+        total_eco1 = _count_eco1_drawings(board, eco1_id)
+        native_eco1 = max(0, total_eco1 - len(self.heatsink_regions))
+
+        self.board_summary = {
+            "board_path": str(self.board_path or ""),
+            "board_name": os.path.basename(self.board_path) if self.board_path else "Unsaved board",
+            "width_mm": w_mm,
+            "height_mm": h_mm,
+            "x_min_mm": x_min_mm,
+            "y_min_mm": y_min_mm,
+            "layer_count": len(copper_ids),
+            "layers": list(layer_names),
+            "board_thickness_mm": self.stack_info.get("board_thickness_mm"),
+            "component_count": len(footprints),
+            "pad_count": len(self.board_pads),
+            "net_count": len(nets),
+            "zone_count": _count_board_zones(board),
+            "native_eco1_count": native_eco1,
+            "custom_heatsink_count": len(self.heatsink_regions),
+            "total_eco1_count": total_eco1,
+            "suggested_res_mm": self.suggested_res,
+        }
+
+    def load_file(
+        self,
+        board_path: str | Path,
+        heatsink_regions: Optional[Sequence[api.HeatsinkRegionInput]] = None,
+        stackup_override: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Load an IPC-2581 (or KiCad) file and return its board summary.
+
+        Parameters
+        ----------
+        board_path : str or pathlib.Path
+            Path to ``.xml``, ``.cvg``, ``.zip``, or ``.kicad_pcb``.
+        heatsink_regions : sequence, optional
+            Optional initial heatsink rectangles in KiCad Y-down mm.
+        stackup_override : dict, optional
+            Optional stackup thickness overrides.
+
+        Returns
+        -------
+        dict
+            Board summary metadata dictionary.
+        """
+        path_obj = Path(str(board_path))
+        if not path_obj.exists():
+            raise FileNotFoundError(f"Board file not found: {path_obj}")
+
+        self._clear_plugin_caches()
+        self.board_path = str(path_obj)
+        self.heatsink_regions = api.normalize_heatsink_regions(heatsink_regions)
+        self.stackup_override = dict(stackup_override) if stackup_override else None
+
+        if upstream_bridge.is_ipc2581_path(path_obj):
+            self.document = parse_ipc2581(path_obj)
+            self.board = upstream_bridge.load_board(
+                self.document,
+                heatsink_regions=self.heatsink_regions or None,
+                stackup_override=self.stackup_override,
+            )
+        else:
+            self.document = None
+            self.board = upstream_bridge.load_board(
+                path_obj,
+                heatsink_regions=self.heatsink_regions or None,
+                stackup_override=self.stackup_override,
+            )
+
+        self._refresh_board_metadata()
+        return dict(self.board_summary)
+
+    def set_heatsink_regions(
+        self, regions: Sequence[api.HeatsinkRegionInput]
+    ) -> Dict[str, Any]:
+        """Replace custom heatsink rectangles on the loaded board and refresh metadata."""
+        if self.board is None:
+            raise RuntimeError("Load a PCB file before defining heatsink regions.")
+
+        self.heatsink_regions = api.normalize_heatsink_regions(regions)
+        self._clear_plugin_caches()
+
+        if self.document is not None:
+            self.board = upstream_bridge.load_board(
+                self.document,
+                heatsink_regions=self.heatsink_regions or None,
+                stackup_override=self.stackup_override,
+            )
+        elif self.board_path:
+            self.board = upstream_bridge.load_board(
+                self.board_path,
+                heatsink_regions=self.heatsink_regions or None,
+                stackup_override=self.stackup_override,
+            )
+
+        self._refresh_board_metadata()
+        return dict(self.board_summary)
+
+    def _default_output_dir(self) -> str:
+        """Compute default output folder adjacent to the loaded board."""
+        board_dir = os.path.dirname(self.board_path) if self.board_path else ""
+        default_dir = (
+            os.path.join(board_dir, "ThermalSim_results")
+            if board_dir
+            else os.path.join(
+                os.path.expanduser("~"), "Documents", "ThermalSim_results"
+            )
+        )
+        last_settings = self.plugin._load_settings()
+        saved_out = (
+            last_settings.get("output_dir") if isinstance(last_settings, dict) else None
+        )
+        if saved_out and os.path.isdir(saved_out):
+            return str(saved_out)
+        return default_dir
+
+    def pick_pads(
+        self,
+        parent_window: Optional[Any] = None,
+        initial_net: str = "",
+        title: str = "Pick Pads from Board",
+    ) -> List[Dict[str, Any]]:
+        """Open upstream ``PadPickerDialog`` so users can pick heat-source/current pads."""
+        if not self.board_pads:
+            self.wx.MessageBox(
+                "No copper pads were found on the loaded board.",
+                "FabThermSim",
+            )
+            return []
+        picker = self._gui_dialogs_mod.PadPickerDialog(
+            parent_window, self.board_pads, initial_net=initial_net, title=title
+        )
+        try:
+            if picker.ShowModal() != self.wx.ID_OK:
+                return []
+            return list(picker.get_selected_pads())
+        finally:
+            picker.Destroy()
+
+    def build_settings_dialog_kwargs(
+        self, parent_window: Optional[Any] = None
+    ) -> Dict[str, Any]:
+        """Build keyword arguments for upstream ``SettingsDialog``."""
+        if self.board is None:
+            raise RuntimeError("No board loaded.")
+
+        board = self.board
+        copper_ids = self.copper_ids
+        layer_names = self.layer_names
+        bbox = self.bbox
+        stack_info = self.stack_info
+        pads_list: List[Any] = []
+        pad_names: List[str] = []
+        default_output_dir = self._default_output_dir()
+
+        defaults = self.plugin._load_settings()
+        if not isinstance(defaults, dict):
+            defaults = {}
+        defaults = dict(defaults)
+        if self.heatsink_regions:
+            defaults["use_heatsink"] = True
+
+        def selection_provider() -> List[Dict[str, Any]]:
+            dlg_parent = getattr(self.plugin, "settings_dialog", None) or parent_window
+            return self.pick_pads(
+                parent_window=dlg_parent,
+                title="Pick Heat-Source / Terminal Pads",
+            )
+
+        def run_callback(settings: Dict[str, Any]) -> None:
+            self.plugin._save_settings(settings)
+            pad_lookup = self.plugin._maybe_build_pad_lookup(board, settings)
+            power_pads = self.plugin._resolve_power_pad_objects(
+                board, settings, legacy_pads=pads_list, pad_lookup=pad_lookup
+            )
+            current_pads = self.plugin._resolve_current_pad_objects(
+                board, settings, pad_lookup=pad_lookup
+            )
+            focus_pads = self.plugin._unique_pads(power_pads + current_pads)
+            try:
+                self.plugin._run_simulation(
+                    board,
+                    copper_ids,
+                    layer_names,
+                    bbox,
+                    pads_list,
+                    settings,
+                    stack_info,
+                    pad_names,
+                    zone_refill_s=0.0,
+                    focus_pads=focus_pads,
+                )
+            except Exception:
+                error_text = traceback.format_exc()
+                if self.plugin.settings_dialog is not None:
+                    try:
+                        self.plugin.settings_dialog.set_run_state(
+                            "failed",
+                            "The simulation failed. See the error dialog for details.",
+                        )
+                    except Exception:
+                        pass
+                self.wx.MessageBox(error_text, "FabThermSim Error")
+
+        def close_callback() -> None:
+            self.plugin.settings_dialog = None
+            self._clear_plugin_caches()
+
+        def preflight_callback(settings: Dict[str, Any]) -> Any:
+            return self.plugin._preflight(board, copper_ids, bbox, settings)
+
+        w_mm = float(self.board_summary.get("width_mm", 0.0))
+        h_mm = float(self.board_summary.get("height_mm", 0.0))
+        stackup_thickness_mm = stack_info.get("board_thickness_mm")
+
+        return {
+            "parent": parent_window,
+            "selected_count": 0,
+            "suggested_res": self.suggested_res,
+            "layer_names": layer_names,
+            "preview_callback": self.plugin.generate_preview,
+            "selection_provider": selection_provider,
+            "run_callback": run_callback,
+            "close_callback": close_callback,
+            "preflight_callback": preflight_callback,
+            "load_settings_callback": self.plugin._load_settings,
+            "save_settings_callback": self.plugin._save_settings,
+            "stackup_details": self.stackup_details,
+            "pad_names": pad_names,
+            "initial_power_pads": [],
+            "default_output_dir": default_output_dir,
+            "defaults": defaults,
+            "board_name": self.board_summary.get("board_name", "Unsaved board"),
+            "board_size_mm": (w_mm, h_mm),
+            "defer_initial_preflight": True,
+            "stackup_thickness_mm": stackup_thickness_mm,
+            "board_pads": self.board_pads,
+        }
+
+    def open_settings_dialog(self, parent_window: Optional[Any] = None) -> Any:
+        """Create and display upstream ``SettingsDialog`` for the loaded board."""
+        if self.board is None:
+            raise RuntimeError("Load an IPC-2581 board before opening simulation settings.")
+
+        existing = getattr(self.plugin, "settings_dialog", None)
+        if existing is not None:
+            try:
+                existing.Raise()
+                return existing
+            except Exception:
+                self.plugin.settings_dialog = None
+
+        self.host_window = parent_window
+        self.plugin.host_window = parent_window
+        kwargs = self.build_settings_dialog_kwargs(parent_window=parent_window)
+        call_supported = self._sim_core_mod.call_with_supported_kwargs
+        SettingsDialogCls = self._gui_dialogs_mod.SettingsDialog
+
+        dlg = call_supported(
+            SettingsDialogCls,
+            kwargs["parent"],
+            kwargs["selected_count"],
+            kwargs["suggested_res"],
+            kwargs["layer_names"],
+            preview_callback=kwargs["preview_callback"],
+            selection_provider=kwargs["selection_provider"],
+            run_callback=kwargs["run_callback"],
+            close_callback=kwargs["close_callback"],
+            preflight_callback=kwargs["preflight_callback"],
+            load_settings_callback=kwargs["load_settings_callback"],
+            save_settings_callback=kwargs["save_settings_callback"],
+            stackup_details=kwargs["stackup_details"],
+            pad_names=kwargs["pad_names"],
+            initial_power_pads=kwargs["initial_power_pads"],
+            default_output_dir=kwargs["default_output_dir"],
+            defaults=kwargs["defaults"],
+            board_name=kwargs["board_name"],
+            board_size_mm=kwargs["board_size_mm"],
+            defer_initial_preflight=kwargs["defer_initial_preflight"],
+            stackup_thickness_mm=kwargs["stackup_thickness_mm"],
+            optional_kwargs={"board_pads": kwargs["board_pads"]},
+        )
+        self.plugin.settings_dialog = dlg
+        try:
+            dlg.Show()
+        except Exception:
+            try:
+                dlg.ShowModal()
+            finally:
+                self.plugin.settings_dialog = None
+                dlg.Destroy()
+        return dlg
+
+
+def create_heatsink_regions_dialog_class(wx: Any) -> type:
+    """Create the ``HeatsinkRegionsDialog`` subclass bound to ``wx``."""
+
+    class HeatsinkRegionsDialog(wx.Dialog):
+        """Modal dialog for defining rectangular ``User.Eco1`` heatsink regions."""
+
+        def __init__(
+            self,
+            parent: Any,
+            initial_regions: Sequence[Dict[str, float]],
+            board_bbox_mm: Tuple[float, float, float, float],
+            native_eco1_count: int = 0,
+        ) -> None:
+            style = getattr(wx, "DEFAULT_DIALOG_STYLE", 0) | getattr(wx, "RESIZE_BORDER", 0)
+            super().__init__(parent, title="Define Heatsink Region(s)", style=style)
+
+            self._regions: List[Dict[str, float]] = [
+                dict(r) for r in api.normalize_heatsink_regions(initial_regions)
+            ]
+            self._board_bbox = board_bbox_mm
+            bx0, by0, bw, bh = board_bbox_mm
+
+            sizer = wx.BoxSizer(wx.VERTICAL)
+            info_text = (
+                f"Board bounds (KiCad Y-down mm): X=[{bx0:.2f}, {bx0 + bw:.2f}], "
+                f"Y=[{by0:.2f}, {by0 + bh:.2f}] ({bw:.2f} x {bh:.2f} mm).\n"
+                f"Native IPC-2581 Eco1 shapes detected: {native_eco1_count}."
+            )
+            sizer.Add(wx.StaticText(self, label=info_text), 0, wx.EXPAND | wx.ALL, 10)
+
+            self.region_list = wx.ListCtrl(self, style=getattr(wx, "LC_REPORT", 0))
+            for idx, (col_name, width) in enumerate(
+                [("X (mm)", 100), ("Y (mm)", 100), ("Width (mm)", 110), ("Height (mm)", 110)]
+            ):
+                self.region_list.InsertColumn(idx, col_name, width=width)
+            self.region_list.SetMinSize((440, 160))
+            sizer.Add(self.region_list, 1, wx.EXPAND | wx.LEFT | wx.RIGHT, 10)
+
+            form = wx.BoxSizer(wx.HORIZONTAL)
+            self.txt_x = wx.TextCtrl(self, value=f"{bx0:.2f}")
+            self.txt_y = wx.TextCtrl(self, value=f"{by0:.2f}")
+            self.txt_w = wx.TextCtrl(self, value=f"{max(1.0, bw):.2f}")
+            self.txt_h = wx.TextCtrl(self, value=f"{max(1.0, bh):.2f}")
+            for lbl, ctrl in [
+                ("X:", self.txt_x),
+                ("Y:", self.txt_y),
+                ("W:", self.txt_w),
+                ("H:", self.txt_h),
+            ]:
+                form.Add(
+                    wx.StaticText(self, label=lbl),
+                    0,
+                    wx.ALIGN_CENTER_VERTICAL | wx.RIGHT,
+                    4,
+                )
+                form.Add(ctrl, 1, wx.EXPAND | wx.RIGHT, 8)
+            sizer.Add(form, 0, wx.EXPAND | wx.ALL, 10)
+
+            action_row = wx.BoxSizer(wx.HORIZONTAL)
+            btn_add = wx.Button(self, label="Add Region")
+            btn_add.Bind(wx.EVT_BUTTON, self._on_add_region)
+            btn_preset = wx.Button(self, label="Full Board Preset")
+            btn_preset.Bind(wx.EVT_BUTTON, self._on_full_board_preset)
+            btn_remove = wx.Button(self, label="Remove Selected")
+            btn_remove.Bind(wx.EVT_BUTTON, self._on_remove_selected)
+            btn_clear = wx.Button(self, label="Clear All")
+            btn_clear.Bind(wx.EVT_BUTTON, self._on_clear_all)
+            for btn in (btn_add, btn_preset, btn_remove, btn_clear):
+                action_row.Add(btn, 0, wx.RIGHT, 6)
+            sizer.Add(action_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+
+            btn_row = wx.BoxSizer(wx.HORIZONTAL)
+            btn_row.AddStretchSpacer()
+            btn_ok = wx.Button(self, wx.ID_OK, label="Apply")
+            btn_ok.Bind(wx.EVT_BUTTON, self._on_ok)
+            btn_cancel = wx.Button(self, wx.ID_CANCEL, label="Cancel")
+            btn_cancel.Bind(wx.EVT_BUTTON, self._on_cancel)
+            btn_row.Add(btn_ok, 0, wx.RIGHT, 6)
+            btn_row.Add(btn_cancel, 0)
+            sizer.Add(btn_row, 0, wx.EXPAND | wx.ALL, 10)
+
+            self.SetSizer(sizer)
+            self.SetSize((520, 390))
+            self.Center()
+            self._render_regions()
+
+        def _render_regions(self) -> None:
+            try:
+                self.region_list.DeleteAllItems()
+                for idx, reg in enumerate(self._regions):
+                    self.region_list.InsertItem(idx, f"{reg['x_mm']:.3f}")
+                    self.region_list.SetItem(idx, 1, f"{reg['y_mm']:.3f}")
+                    self.region_list.SetItem(idx, 2, f"{reg['width_mm']:.3f}")
+                    self.region_list.SetItem(idx, 3, f"{reg['height_mm']:.3f}")
+            except Exception:
+                pass
+
+        def _on_add_region(self, event: Any) -> None:
+            _ = event
+            try:
+                candidate = {
+                    "x_mm": float(self.txt_x.GetValue()),
+                    "y_mm": float(self.txt_y.GetValue()),
+                    "width_mm": float(self.txt_w.GetValue()),
+                    "height_mm": float(self.txt_h.GetValue()),
+                }
+                norm = api.normalize_heatsink_regions([candidate])
+            except ValueError as exc:
+                wx.MessageBox(str(exc), "Invalid Heatsink Region")
+                return
+            self._regions.extend(norm)
+            self._render_regions()
+
+        def _on_full_board_preset(self, event: Any) -> None:
+            _ = event
+            bx0, by0, bw, bh = self._board_bbox
+            if bw <= 0.0 or bh <= 0.0:
+                return
+            self._regions.append(
+                {
+                    "x_mm": float(bx0),
+                    "y_mm": float(by0),
+                    "width_mm": float(bw),
+                    "height_mm": float(bh),
+                }
+            )
+            self._render_regions()
+
+        def _on_remove_selected(self, event: Any) -> None:
+            _ = event
+            indices = set()
+            try:
+                idx = self.region_list.GetFirstSelected()
+                while idx != -1:
+                    indices.add(idx)
+                    idx = self.region_list.GetNextItem(
+                        idx,
+                        getattr(wx, "LIST_NEXT_ALL", 0),
+                        getattr(wx, "LIST_STATE_SELECTED", 0),
+                    )
+            except Exception:
+                pass
+            if indices:
+                self._regions = [
+                    r for i, r in enumerate(self._regions) if i not in indices
+                ]
+                self._render_regions()
+
+        def _on_clear_all(self, event: Any) -> None:
+            _ = event
+            self._regions = []
+            self._render_regions()
+
+        def _on_ok(self, event: Any) -> None:
+            _ = event
+            try:
+                self.EndModal(wx.ID_OK)
+            except Exception:
+                pass
+
+        def _on_cancel(self, event: Any) -> None:
+            _ = event
+            try:
+                self.EndModal(wx.ID_CANCEL)
+            except Exception:
+                pass
+
+        def get_regions(self) -> List[Dict[str, float]]:
+            """Return copies of configured heatsink region dictionaries."""
+            return [dict(r) for r in self._regions]
+
+    return HeatsinkRegionsDialog
+
+
+def create_main_frame_class(wx: Any) -> type:
+    """Create the ``FabThermSimFrame`` main window class bound to ``wx``."""
+    HeatsinkRegionsDialog = create_heatsink_regions_dialog_class(wx)
+
+    class FabThermSimFrame(wx.Frame):
+        """Main standalone desktop window for loading IPC-2581 PCBs and running ThermalSim."""
+
+        def __init__(
+            self,
+            controller: StandaloneThermalController,
+            parent: Optional[Any] = None,
+        ) -> None:
+            super().__init__(
+                parent,
+                title="FabThermSim - Standalone IPC-2581 Thermal & DC Simulator",
+                size=(760, 560),
+            )
+            self.controller = controller
+            self._build_menu()
+            self._build_ui()
+            try:
+                self.CreateStatusBar()
+                self.SetStatusText("Ready - open an IPC-2581 (.xml, .cvg, .zip) file to begin.")
+            except Exception:
+                pass
+            self.Bind(wx.EVT_CLOSE, self._on_close)
+            self.Center()
+            self.refresh_summary()
+
+        def _build_menu(self) -> None:
+            try:
+                menubar = wx.MenuBar()
+                file_menu = wx.Menu()
+                item_open = file_menu.Append(wx.ID_OPEN, "&Open IPC-2581...\tCtrl+O")
+                file_menu.AppendSeparator()
+                item_exit = file_menu.Append(wx.ID_EXIT, "E&xit\tCtrl+Q")
+                menubar.Append(file_menu, "&File")
+
+                sim_menu = wx.Menu()
+                item_hs = sim_menu.Append(wx.ID_ANY, "Define &Heatsink Region(s)...")
+                item_run = sim_menu.Append(wx.ID_ANY, "&Configure && Run Simulation...")
+                menubar.Append(sim_menu, "&Simulation")
+
+                help_menu = wx.Menu()
+                item_info = help_menu.Append(wx.ID_ABOUT, "&Upstream Engine Info")
+                menubar.Append(help_menu, "&Help")
+
+                self.SetMenuBar(menubar)
+                self.Bind(wx.EVT_MENU, self._on_open_file, item_open)
+                self.Bind(wx.EVT_MENU, self._on_close_menu, item_exit)
+                self.Bind(wx.EVT_MENU, self._on_define_heatsink, item_hs)
+                self.Bind(wx.EVT_MENU, self._on_open_settings, item_run)
+                self.Bind(wx.EVT_MENU, self._on_about, item_info)
+            except Exception:
+                pass
+
+        def _build_ui(self) -> None:
+            panel = wx.Panel(self)
+            root = wx.BoxSizer(wx.VERTICAL)
+
+            # File bar
+            file_box = wx.StaticBoxSizer(wx.HORIZONTAL, panel, "IPC-2581 Board")
+            file_parent = file_box.GetStaticBox()
+            self.txt_board_path = wx.TextCtrl(
+                file_parent, value="", style=getattr(wx, "TE_READONLY", 0)
+            )
+            file_box.Add(self.txt_board_path, 1, wx.EXPAND | wx.ALL, 6)
+            self.btn_open = wx.Button(file_parent, label="Open IPC-2581...")
+            self.btn_open.Bind(wx.EVT_BUTTON, self._on_open_file)
+            file_box.Add(self.btn_open, 0, wx.ALL, 6)
+            root.Add(file_box, 0, wx.EXPAND | wx.ALL, 10)
+
+            # Board Summary
+            summary_box = wx.StaticBoxSizer(wx.VERTICAL, panel, "Board & Stackup Summary")
+            summary_parent = summary_box.GetStaticBox()
+            self.lbl_dimensions = wx.StaticText(summary_parent, label="No board loaded.")
+            summary_box.Add(self.lbl_dimensions, 0, wx.EXPAND | wx.ALL, 6)
+            self.lbl_counts = wx.StaticText(summary_parent, label="")
+            summary_box.Add(self.lbl_counts, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
+            self.lbl_heatsink_hint = wx.StaticText(summary_parent, label="")
+            summary_box.Add(
+                self.lbl_heatsink_hint, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 6
+            )
+
+            te_style = getattr(wx, "TE_MULTILINE", 0) | getattr(wx, "TE_READONLY", 0)
+            self.txt_stackup = wx.TextCtrl(summary_parent, value="", style=te_style)
+            self.txt_stackup.SetMinSize((-1, 220))
+            summary_box.Add(self.txt_stackup, 1, wx.EXPAND | wx.ALL, 6)
+            root.Add(summary_box, 1, wx.EXPAND | wx.LEFT | wx.RIGHT, 10)
+
+            # Action buttons
+            actions = wx.BoxSizer(wx.HORIZONTAL)
+            self.btn_heatsink = wx.Button(panel, label="Define Heatsink Region(s)...")
+            self.btn_heatsink.Bind(wx.EVT_BUTTON, self._on_define_heatsink)
+            actions.Add(self.btn_heatsink, 0, wx.RIGHT, 8)
+            actions.AddStretchSpacer()
+            self.btn_configure = wx.Button(panel, label="Configure && Run Simulation...")
+            self.btn_configure.Bind(wx.EVT_BUTTON, self._on_open_settings)
+            actions.Add(self.btn_configure, 0, wx.RIGHT, 8)
+            self.btn_close = wx.Button(panel, label="Close")
+            self.btn_close.Bind(wx.EVT_BUTTON, self._on_close_menu)
+            actions.Add(self.btn_close, 0)
+            root.Add(actions, 0, wx.EXPAND | wx.ALL, 10)
+
+            panel.SetSizer(root)
+
+        def refresh_summary(self) -> None:
+            """Update all labels and button states from ``self.controller.board_summary``."""
+            summary = self.controller.board_summary
+            has_board = bool(summary)
+            self.btn_heatsink.Enable(has_board)
+            self.btn_configure.Enable(has_board)
+
+            if not has_board:
+                self.txt_board_path.SetValue("")
+                self.lbl_dimensions.SetLabel("No board loaded.")
+                self.lbl_counts.SetLabel(
+                    "Open an IPC-2581 (.xml, .cvg, .zip) file to inspect stackup, pads, and nets."
+                )
+                self.lbl_heatsink_hint.SetLabel("")
+                self.txt_stackup.SetValue("")
+                return
+
+            self.txt_board_path.SetValue(str(summary.get("board_path", "")))
+            w_mm = float(summary.get("width_mm", 0.0))
+            h_mm = float(summary.get("height_mm", 0.0))
+            x0 = float(summary.get("x_min_mm", 0.0))
+            y0 = float(summary.get("y_min_mm", 0.0))
+            layers = summary.get("layers") or []
+            thick = summary.get("board_thickness_mm")
+            thick_txt = f" | Laminate {float(thick):.3f} mm" if thick else ""
+            self.lbl_dimensions.SetLabel(
+                f"{summary.get('board_name', '')}: {w_mm:.2f} x {h_mm:.2f} mm "
+                f"(origin {x0:.2f}, {y0:.2f} mm) | {summary.get('layer_count', 0)} copper layers "
+                f"({', '.join(layers)}){thick_txt}"
+            )
+            self.lbl_counts.SetLabel(
+                f"Components: {summary.get('component_count', 0)} | "
+                f"Pads: {summary.get('pad_count', 0)} | "
+                f"Nets: {summary.get('net_count', 0)} | "
+                f"Copper Zones: {summary.get('zone_count', 0)} | "
+                f"Eco1 Heatsink Shapes: {summary.get('total_eco1_count', 0)} "
+                f"({summary.get('native_eco1_count', 0)} native, "
+                f"{summary.get('custom_heatsink_count', 0)} custom)"
+            )
+            if summary.get("total_eco1_count", 0) == 0:
+                self.lbl_heatsink_hint.SetLabel(
+                    "Tip: No User.Eco1 thermal-pad shapes detected in IPC-2581. "
+                    "Click 'Define Heatsink Region(s)...' to add heatsink rectangles if needed."
+                )
+            else:
+                self.lbl_heatsink_hint.SetLabel(
+                    "Heatsink thermal-pad boundary shapes are ready on User.Eco1."
+                )
+            self.txt_stackup.SetValue(
+                self.controller.stackup_details or "Stackup details unavailable."
+            )
+            try:
+                self.SetStatusText(
+                    f"Loaded {summary.get('board_name', '')} "
+                    f"({summary.get('layer_count', 0)} layers, "
+                    f"{summary.get('pad_count', 0)} pads)"
+                )
+            except Exception:
+                pass
+
+        def load_board_file(self, path: str) -> bool:
+            """Load ``path`` via controller, showing a message box on failure."""
+            try:
+                self.controller.load_file(
+                    path,
+                    heatsink_regions=self.controller.heatsink_regions or None,
+                    stackup_override=self.controller.stackup_override,
+                )
+                self.refresh_summary()
+                return True
+            except Exception as exc:
+                wx.MessageBox(f"Failed to load board:\n{exc}", "FabThermSim Error")
+                return False
+
+        def _on_open_file(self, event: Any) -> None:
+            _ = event
+            wildcard = (
+                "IPC-2581 files (*.xml;*.cvg;*.zip;*.ipc2581;*.ipc)|"
+                "*.xml;*.cvg;*.zip;*.ipc2581;*.ipc|"
+                "KiCad PCB (*.kicad_pcb)|*.kicad_pcb|"
+                "All files (*.*)|*.*"
+            )
+            dlg = wx.FileDialog(
+                self,
+                message="Open IPC-2581 PCB File",
+                defaultDir=os.path.dirname(self.controller.board_path or "") or os.getcwd(),
+                wildcard=wildcard,
+                style=getattr(wx, "FD_OPEN", 0) | getattr(wx, "FD_FILE_MUST_EXIST", 0),
+            )
+            try:
+                if dlg.ShowModal() != wx.ID_OK:
+                    return
+                path = dlg.GetPath()
+            finally:
+                dlg.Destroy()
+            # Clear previous custom heatsink regions when switching boards
+            self.controller.heatsink_regions = []
+            self.load_board_file(path)
+
+        def _on_define_heatsink(self, event: Any) -> None:
+            _ = event
+            if self.controller.board is None:
+                return
+            summary = self.controller.board_summary
+            bbox_tuple = (
+                float(summary.get("x_min_mm", 0.0)),
+                float(summary.get("y_min_mm", 0.0)),
+                float(summary.get("width_mm", 0.0)),
+                float(summary.get("height_mm", 0.0)),
+            )
+            dlg = HeatsinkRegionsDialog(
+                self,
+                initial_regions=self.controller.heatsink_regions,
+                board_bbox_mm=bbox_tuple,
+                native_eco1_count=int(summary.get("native_eco1_count", 0)),
+            )
+            try:
+                if dlg.ShowModal() != wx.ID_OK:
+                    return
+                regions = dlg.get_regions()
+            finally:
+                dlg.Destroy()
+            self.controller.set_heatsink_regions(regions)
+            self.refresh_summary()
+
+        def _on_open_settings(self, event: Any) -> None:
+            _ = event
+            if self.controller.board is None:
+                return
+            self.controller.open_settings_dialog(parent_window=self)
+
+        def _on_about(self, event: Any) -> None:
+            _ = event
+            info = upstream_bridge.get_upstream_info()
+            caps = info.get("capabilities", {})
+            msg = (
+                f"FabThermSim (Standalone IPC-2581 PCB Thermal & DC Simulator)\n"
+                f"Upstream ThermalSim: v{info.get('plugin_version')} "
+                f"(commit {info.get('git_commit') or 'n/a'})\n"
+                f"Native C++/OpenMP v4: {caps.get('has_native_pcg', False)}\n"
+                f"pcbnew shim active: {info.get('pcbnew_shim_active', True)}"
+            )
+            wx.MessageBox(msg, "About FabThermSim")
+
+        def _on_close_menu(self, event: Any) -> None:
+            _ = event
+            self.Close()
+
+        def _on_close(self, event: Any) -> None:
+            _ = event
+            settings_dlg = getattr(self.controller.plugin, "settings_dialog", None)
+            if settings_dlg is not None:
+                try:
+                    settings_dlg.Destroy()
+                except Exception:
+                    pass
+                self.controller.plugin.settings_dialog = None
+            self.Destroy()
+
+    return FabThermSimFrame
+
+
+def launch_gui(
+    board_path: Optional[Union[str, Path]] = None,
+    heatsink_regions: Optional[Sequence[api.HeatsinkRegionInput]] = None,
+    stackup_override: Optional[Dict[str, Any]] = None,
+    *,
+    wx_module: Optional[Any] = None,
+    start_mainloop: bool = True,
+) -> int:
+    """Launch the standalone FabThermSim wxPython desktop application.
+
+    Parameters
+    ----------
+    board_path : str or pathlib.Path, optional
+        Optional IPC-2581 (or ``.kicad_pcb``) file to load immediately on startup.
+    heatsink_regions : sequence, optional
+        Optional initial heatsink rectangles on ``User.Eco1``.
+    stackup_override : dict, optional
+        Optional stackup overrides.
+    wx_module : module, optional
+        Optional ``wx`` module injection (used in unit tests).
+    start_mainloop : bool, optional
+        When ``True`` (default), enter ``app.MainLoop()``.
+
+    Returns
+    -------
+    int
+        Exit code (``0`` on clean exit, ``1`` if ``wxPython`` is missing).
+    """
+    wx = _import_wx(wx_module)
+    if wx is None:
+        sys.stderr.write(WX_INSTALL_MESSAGE + "\n")
+        sys.stderr.flush()
+        return 1
+
+    app = wx.GetApp() if hasattr(wx, "GetApp") else None
+    if app is None:
+        app = wx.App(False)
+
+    controller = StandaloneThermalController(wx_module=wx)
+    if heatsink_regions:
+        controller.heatsink_regions = api.normalize_heatsink_regions(heatsink_regions)
+    if stackup_override:
+        controller.stackup_override = dict(stackup_override)
+
+    FrameCls = create_main_frame_class(wx)
+    frame = FrameCls(controller)
+    if board_path is not None:
+        frame.load_board_file(str(board_path))
+    frame.Show()
+
+    if start_mainloop:
+        app.MainLoop()
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    """CLI entrypoint for ``fabthermsim-gui``."""
+    parser = argparse.ArgumentParser(
+        prog="fabthermsim-gui",
+        description="Launch the FabThermSim standalone IPC-2581 desktop GUI.",
+    )
+    parser.add_argument(
+        "board",
+        nargs="?",
+        default=None,
+        help="Optional IPC-2581 (.xml, .cvg, .zip) file to open on startup.",
+    )
+    parser.add_argument(
+        "--heatsink-rect",
+        action="append",
+        metavar="X,Y,W,H",
+        help="Initial User.Eco1 heatsink rectangle in KiCad Y-down mm.",
+    )
+    args = parser.parse_args(argv)
+
+    regions: Optional[List[Dict[str, float]]] = None
+    if args.heatsink_rect:
+        from .cli import _CliUsageError, _parse_heatsink_rect_spec
+
+        try:
+            regions = [_parse_heatsink_rect_spec(s) for s in args.heatsink_rect]
+        except _CliUsageError as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            return 2
+
+    return launch_gui(board_path=args.board, heatsink_regions=regions)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
