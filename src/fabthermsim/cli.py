@@ -302,12 +302,64 @@ def _parse_heatsink_rect_spec(spec: str) -> Dict[str, float]:
     }
 
 
+def _parse_heatsink_poly_spec(spec: str) -> Dict[str, Any]:
+    """Parse ``X1,Y1;X2,Y2;X3,Y3;...`` (mm in KiCad Y-down) into a polygon heatsink dict."""
+    raw = str(spec).strip()
+    if raw.endswith(";"):
+        raw = raw[:-1].strip()
+    if not raw:
+        raise _CliUsageError(
+            f"Invalid --heatsink-poly syntax {spec!r}; expected 'x1,y1;x2,y2;x3,y3;...' in mm."
+        )
+    tokens = [tok.strip() for tok in raw.split(";")]
+    if len(tokens) < 3 or any(not tok for tok in tokens):
+        raise _CliUsageError(
+            f"Invalid --heatsink-poly syntax {spec!r}; expected at least 3 semicolon-separated 'x,y' points."
+        )
+
+    pts: List[List[float]] = []
+    for tok in tokens:
+        coords = [c.strip() for c in tok.split(",")]
+        if len(coords) != 2 or not coords[0] or not coords[1]:
+            raise _CliUsageError(
+                f"Invalid point {tok!r} in --heatsink-poly {spec!r}; expected 'x,y'."
+            )
+        try:
+            vx, vy = float(coords[0]), float(coords[1])
+        except ValueError as exc:
+            raise _CliUsageError(
+                f"Invalid numeric coordinates in --heatsink-poly {spec!r}."
+            ) from exc
+        if not (math.isfinite(vx) and math.isfinite(vy)):
+            raise _CliUsageError(
+                f"Non-finite coordinates in --heatsink-poly {spec!r}."
+            )
+        pts.append([vx, vy])
+
+    try:
+        return api.normalize_heatsink_regions([{"kind": "polygon", "points_mm": pts}])[0]
+    except ValueError as exc:
+        raise _CliUsageError(f"Invalid --heatsink-poly {spec!r}: {exc}") from exc
+
+
 def _parse_heatsink_rects(args: argparse.Namespace) -> Optional[List[Dict[str, float]]]:
     """Extract and parse any ``--heatsink-rect`` CLI options."""
     raw_specs = getattr(args, "heatsink_rect", None)
     if not raw_specs:
         return None
     return [_parse_heatsink_rect_spec(spec) for spec in raw_specs]
+
+
+def _parse_heatsink_regions(args: argparse.Namespace) -> Optional[List[Dict[str, Any]]]:
+    """Extract and parse ``--heatsink-rect`` and ``--heatsink-poly`` CLI options."""
+    regions: List[Dict[str, Any]] = []
+    raw_rects = getattr(args, "heatsink_rect", None) or []
+    for spec in raw_rects:
+        regions.append(_parse_heatsink_rect_spec(spec))
+    raw_polys = getattr(args, "heatsink_poly", None) or []
+    for spec in raw_polys:
+        regions.append(_parse_heatsink_poly_spec(spec))
+    return regions or None
 
 
 def _parse_stackup_override(args: argparse.Namespace) -> Optional[Dict[str, Any]]:
@@ -504,6 +556,15 @@ def _add_board_override_flags(parser: argparse.ArgumentParser) -> None:
         help=(
             "Define a User.Eco1 heatsink rectangle in KiCad Y-down mm "
             "(e.g. '10,15,20,12'). Can be repeated."
+        ),
+    )
+    parser.add_argument(
+        "--heatsink-poly",
+        action="append",
+        metavar="X1,Y1;X2,Y2;X3,Y3;...",
+        help=(
+            "Define a User.Eco1 heatsink polygon in KiCad Y-down mm "
+            "(e.g. '10,10;30,10;30,20;20,20;20,30;10,30'). Can be repeated."
         ),
     )
     parser.add_argument(
@@ -829,7 +890,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.command == "gui":
             from . import gui
 
-            heatsink_regions = _parse_heatsink_rects(args)
+            heatsink_regions = _parse_heatsink_regions(args)
             stackup_override = _parse_stackup_override(args)
             return int(
                 gui.launch_gui(
@@ -854,7 +915,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 **info,
             }
         elif args.command == "inspect":
-            heatsink_regions = _parse_heatsink_rects(args)
+            heatsink_regions = _parse_heatsink_regions(args)
             stackup_override = _parse_stackup_override(args)
             with contextlib.redirect_stdout(sys.stderr):
                 result = api.inspect_board(
@@ -863,7 +924,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     stackup_override=stackup_override,
                 )
         elif args.command == "validate":
-            heatsink_regions = _parse_heatsink_rects(args)
+            heatsink_regions = _parse_heatsink_regions(args)
             stackup_override = _parse_stackup_override(args)
             job_config = _build_job_config(args)
             with contextlib.redirect_stdout(sys.stderr):
@@ -874,7 +935,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     stackup_override=stackup_override,
                 )
         elif args.command == "run":
-            heatsink_regions = _parse_heatsink_rects(args)
+            heatsink_regions = _parse_heatsink_regions(args)
             stackup_override = _parse_stackup_override(args)
             job_config = _build_job_config(args)
             refill = bool(job_config.get("refill_zones", False))
@@ -890,7 +951,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     stackup_override=stackup_override,
                 )
         elif args.command == "sweep":
-            heatsink_regions = _parse_heatsink_rects(args)
+            heatsink_regions = _parse_heatsink_regions(args)
             stackup_override = _parse_stackup_override(args)
             values = _parse_values_list(args.values)
             job_config = _build_job_config(args)

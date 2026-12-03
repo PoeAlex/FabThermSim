@@ -1048,9 +1048,56 @@ def _extract_chain_points_mm(chain: Any) -> Tuple[Tuple[float, float], ...]:
     return tuple(pts)
 
 
+def _polygon_area_mm2(points: Sequence[Sequence[float]]) -> float:
+    """Compute unsigned shoelace area in mm^2 for a 2D polygon."""
+    n = len(points)
+    if n < 3:
+        return 0.0
+    area2 = 0.0
+    for i in range(n):
+        x0 = float(points[i][0])
+        y0 = float(points[i][1])
+        x1 = float(points[(i + 1) % n][0])
+        y1 = float(points[(i + 1) % n][1])
+        area2 += x0 * y1 - x1 * y0
+    return 0.5 * abs(area2)
+
+
+def _collapse_poly_points(points: Sequence[Any]) -> Optional[List[List[float]]]:
+    """Validate and collapse consecutive/closing duplicate 2D points."""
+    if isinstance(points, (str, bytes)) or not isinstance(points, Sequence):
+        return None
+    pts: List[Tuple[float, float]] = []
+    for pt in points:
+        if isinstance(pt, (str, bytes)) or not isinstance(pt, Sequence) or len(pt) != 2:
+            return None
+        try:
+            vx = float(pt[0])
+            vy = float(pt[1])
+        except (TypeError, ValueError):
+            return None
+        if not (math.isfinite(vx) and math.isfinite(vy)):
+            return None
+        if not pts or (abs(vx - pts[-1][0]) > 1e-12 or abs(vy - pts[-1][1]) > 1e-12):
+            pts.append((vx, vy))
+
+    if len(pts) >= 2 and abs(pts[-1][0] - pts[0][0]) <= 1e-12 and abs(pts[-1][1] - pts[0][1]) <= 1e-12:
+        pts.pop()
+    if len(pts) < 3 or _polygon_area_mm2(pts) <= 1e-12:
+        return None
+    return [[x, y] for x, y in pts]
+
+
 def _normalize_heatsink_rect_dict(region: Any) -> Optional[Dict[str, float]]:
     """Normalize a heatsink rectangle dict or 4-tuple into ``{x_mm, y_mm, width_mm, height_mm}``."""
     if isinstance(region, dict):
+        kind_norm = str(region.get("kind") or "").strip().lower()
+        if kind_norm in ("polygon", "poly") or (
+            not kind_norm and ("points_mm" in region or "points" in region)
+        ):
+            return None
+        if kind_norm and kind_norm not in ("rect", "rectangle"):
+            return None
         try:
             x_mm = float(region["x_mm"])
             y_mm = float(region["y_mm"])
@@ -1058,7 +1105,7 @@ def _normalize_heatsink_rect_dict(region: Any) -> Optional[Dict[str, float]]:
             h_mm = float(region["height_mm"])
         except (KeyError, TypeError, ValueError):
             return None
-    elif isinstance(region, (tuple, list)) and len(region) == 4:
+    elif isinstance(region, (tuple, list)) and len(region) == 4 and not isinstance(region[0], (tuple, list)):
         try:
             x_mm, y_mm, w_mm, h_mm = (float(v) for v in region)
         except (TypeError, ValueError):
@@ -1075,6 +1122,57 @@ def _normalize_heatsink_rect_dict(region: Any) -> Optional[Dict[str, float]]:
         "width_mm": w_mm,
         "height_mm": h_mm,
     }
+
+
+def _normalize_heatsink_region_dict(region: Any) -> Optional[Dict[str, Any]]:
+    """Normalize a heatsink rectangle or polygon into its canonical dict representation."""
+    if isinstance(region, dict):
+        kind_norm = str(region.get("kind") or "").strip().lower()
+        is_poly = kind_norm in ("polygon", "poly") or (
+            not kind_norm and ("points_mm" in region or "points" in region)
+        )
+        if is_poly:
+            raw_pts = region.get("points_mm") if "points_mm" in region else region.get("points")
+            pts = _collapse_poly_points(raw_pts) if raw_pts is not None else None
+            if pts is None:
+                return None
+            return {"kind": "polygon", "points_mm": pts}
+        return _normalize_heatsink_rect_dict(region)
+
+    if isinstance(region, (tuple, list)) and len(region) > 0 and isinstance(region[0], (tuple, list)):
+        pts = _collapse_poly_points(region)
+        if pts is None:
+            return None
+        return {"kind": "polygon", "points_mm": pts}
+
+    return _normalize_heatsink_rect_dict(region)
+
+
+def heatsink_region_outline_mm(region: Any) -> Tuple[Tuple[float, float], ...]:
+    """Return closed-loop vertices ``((x0, y0), ...)`` in Y-down mm for a rect or polygon heatsink."""
+    norm = _normalize_heatsink_region_dict(region)
+    if norm is None:
+        return ()
+    if norm.get("kind") == "polygon":
+        return tuple((float(p[0]), float(p[1])) for p in norm["points_mm"])
+    x0 = float(norm["x_mm"])
+    y0 = float(norm["y_mm"])
+    w = float(norm["width_mm"])
+    h = float(norm["height_mm"])
+    return (
+        (x0, y0),
+        (x0 + w, y0),
+        (x0 + w, y0 + h),
+        (x0, y0 + h),
+    )
+
+
+def heatsink_region_bbox_mm(region: Any) -> Tuple[float, float, float, float]:
+    """Return ``(x_min_mm, y_min_mm, x_max_mm, y_max_mm)`` for a rect or polygon heatsink."""
+    outline = heatsink_region_outline_mm(region)
+    if not outline:
+        return (0.0, 0.0, 0.0, 0.0)
+    return _bbox_from_points(outline)
 
 
 def normalize_drag_rect(
@@ -1141,7 +1239,8 @@ class BoardViewModel:
     native_eco1_rects : list of Eco1RegionItem
         Native ``User.Eco1`` heatsink boundary shapes from the loaded board.
     heatsink_regions : list of dict
-        Mutable list of custom heatsink dicts ``{x_mm, y_mm, width_mm, height_mm}``.
+        Mutable list of custom heatsink dicts (rectangles ``{x_mm, y_mm, width_mm, height_mm}``
+        and polygons ``{kind: "polygon", points_mm: [[x0, y0], ...]}``).
     nets : list of str
         Sorted unique non-empty net names found on the board.
     board_outline_mm : tuple of (float, float), optional
@@ -1156,7 +1255,7 @@ class BoardViewModel:
     pads: List[PadHitItem]
     components: List[ComponentLabelItem]
     native_eco1_rects: List[Eco1RegionItem]
-    heatsink_regions: List[Dict[str, float]]
+    heatsink_regions: List[Dict[str, Any]]
     nets: List[str]
     board_outline_mm: Optional[Tuple[Tuple[float, float], ...]] = None
     board_outline_holes_mm: Tuple[Tuple[Tuple[float, float], ...], ...] = ()
@@ -1273,11 +1372,11 @@ class BoardViewModel:
     def update_heatsink_regions(
         self,
         regions: Optional[Sequence[Any]],
-    ) -> List[Dict[str, float]]:
+    ) -> List[Dict[str, Any]]:
         """Replace ``heatsink_regions`` in place with normalized copies."""
-        normalized: List[Dict[str, float]] = []
+        normalized: List[Dict[str, Any]] = []
         for reg in (regions or ()):
-            norm = _normalize_heatsink_rect_dict(reg)
+            norm = _normalize_heatsink_region_dict(reg)
             if norm is not None:
                 normalized.append(norm)
         self.heatsink_regions[:] = normalized
@@ -1910,9 +2009,9 @@ class BoardViewModel:
                 )
 
         # 5. Custom heatsink regions + native Eco1 shapes
-        norm_heatsinks: List[Dict[str, float]] = []
+        norm_heatsinks: List[Dict[str, Any]] = []
         for reg in (heatsink_regions or ()):
-            norm = _normalize_heatsink_rect_dict(reg)
+            norm = _normalize_heatsink_region_dict(reg)
             if norm is not None:
                 norm_heatsinks.append(norm)
 
@@ -1967,19 +2066,33 @@ class BoardViewModel:
                     dy = float(dbb.GetY()) * 1e-6
                     dw = max(0.0, float(dbb.GetWidth()) * 1e-6)
                     dh = max(0.0, float(dbb.GetHeight()) * 1e-6)
+                    outline_pts: Tuple[Tuple[float, float], ...] = ()
+                    poly_attr = getattr(d, "heatsink_polygon_mm", None)
+                    if poly_attr is not None and len(poly_attr) >= 3:
+                        outline_pts = tuple((float(p[0]), float(p[1])) for p in poly_attr)
+                    elif hasattr(d, "GetPolyShape"):
+                        try:
+                            pset = d.GetPolyShape()
+                            if pset is not None and int(pset.OutlineCount()) > 0:
+                                outline_pts = _chain_to_mm(pset.Outline(0))
+                        except Exception:
+                            outline_pts = ()
+                    if len(outline_pts) < 3:
+                        outline_pts = (
+                            (dx, dy),
+                            (dx + dw, dy),
+                            (dx + dw, dy + dh),
+                            (dx, dy + dh),
+                        )
+                    bbox_item = _bbox_from_points(outline_pts)
                     native_eco1.append(
                         Eco1RegionItem(
-                            x_mm=dx,
-                            y_mm=dy,
-                            width_mm=dw,
-                            height_mm=dh,
-                            outline_mm=(
-                                (dx, dy),
-                                (dx + dw, dy),
-                                (dx + dw, dy + dh),
-                                (dx, dy + dh),
-                            ),
-                            bbox_mm=(dx, dy, dx + dw, dy + dh),
+                            x_mm=bbox_item[0],
+                            y_mm=bbox_item[1],
+                            width_mm=max(0.0, bbox_item[2] - bbox_item[0]),
+                            height_mm=max(0.0, bbox_item[3] - bbox_item[1]),
+                            outline_mm=outline_pts,
+                            bbox_mm=bbox_item,
                         )
                     )
                 except Exception:
@@ -2190,7 +2303,11 @@ class BoardViewport:
 # ---------------------------------------------------------------------------
 # BoardSelectionState
 # ---------------------------------------------------------------------------
-VALID_INTERACTION_MODES: Tuple[str, ...] = ("select_pads", "draw_heatsink")
+VALID_INTERACTION_MODES: Tuple[str, ...] = (
+    "select_pads",
+    "draw_heatsink",
+    "draw_heatsink_poly",
+)
 
 
 class BoardSelectionState:
@@ -2209,7 +2326,8 @@ class BoardSelectionState:
     show_heatsink : bool, optional
         Whether ``User.Eco1`` and custom heatsink overlays are displayed.
     mode : str, optional
-        Interaction mode: ``"select_pads"`` or ``"draw_heatsink"``.
+        Interaction mode: ``"select_pads"``, ``"draw_heatsink"``, or
+        ``"draw_heatsink_poly"``.
     net_filter : str, optional
         Active net filter (``""`` for all nets, ``"(no net)"`` for unassigned).
     search_text : str, optional
@@ -2221,7 +2339,9 @@ class BoardSelectionState:
     highlight_net : str, optional
         Net name to emphasize across copper features.
     selected_heatsink_idx : int, optional
-        Index of the currently selected custom heatsink rectangle.
+        Index of the currently selected custom heatsink region.
+    heatsink_poly_draft : sequence of (float, float), optional
+        In-progress polygon heatsink vertices in KiCad Y-down mm.
     """
 
     def __init__(
@@ -2237,6 +2357,7 @@ class BoardSelectionState:
         hovered_pad_key: Optional[str] = None,
         highlight_net: str = "",
         selected_heatsink_idx: Optional[int] = None,
+        heatsink_poly_draft: Optional[Sequence[Tuple[float, float]]] = None,
     ) -> None:
         self._all_layers_implicit = visible_layers is None
         self._visible_layers: Set[int] = (
@@ -2254,6 +2375,9 @@ class BoardSelectionState:
         self.hovered_pad_key: Optional[str] = hovered_pad_key
         self.highlight_net = str(highlight_net or "")
         self.selected_heatsink_idx: Optional[int] = selected_heatsink_idx
+        self.heatsink_poly_draft: List[Tuple[float, float]] = [
+            (float(p[0]), float(p[1])) for p in (heatsink_poly_draft or ())
+        ]
 
     @property
     def visible_layers(self) -> Set[int]:
@@ -2284,12 +2408,78 @@ class BoardSelectionState:
                 self.selected_heatsink_idx = None
 
     def set_mode(self, mode: str) -> None:
-        """Set canvas interaction mode (``'select_pads'`` or ``'draw_heatsink'``)."""
+        """Set canvas interaction mode (``'select_pads'``, ``'draw_heatsink'``, or ``'draw_heatsink_poly'``)."""
         if mode not in VALID_INTERACTION_MODES:
             raise ValueError(
                 f"Invalid mode {mode!r}; expected one of {VALID_INTERACTION_MODES}."
             )
+        if self.mode == "draw_heatsink_poly" and mode != "draw_heatsink_poly":
+            self.clear_heatsink_poly_draft()
         self.mode = mode
+
+    def add_heatsink_poly_point(self, x_mm: float, y_mm: float) -> List[Tuple[float, float]]:
+        """Append a finite ``(x_mm, y_mm)`` vertex to ``heatsink_poly_draft``."""
+        fx = float(x_mm)
+        fy = float(y_mm)
+        if not (math.isfinite(fx) and math.isfinite(fy)):
+            return list(self.heatsink_poly_draft)
+        if self.heatsink_poly_draft:
+            lx, ly = self.heatsink_poly_draft[-1]
+            if abs(fx - lx) <= 1e-12 and abs(fy - ly) <= 1e-12:
+                return list(self.heatsink_poly_draft)
+        self.heatsink_poly_draft.append((fx, fy))
+        return list(self.heatsink_poly_draft)
+
+    def undo_heatsink_poly_point(self) -> Optional[Tuple[float, float]]:
+        """Remove and return the most recently added draft polygon point, or ``None``."""
+        if not self.heatsink_poly_draft:
+            return None
+        return self.heatsink_poly_draft.pop()
+
+    def clear_heatsink_poly_draft(self) -> None:
+        """Discard all in-progress polygon heatsink draft vertices."""
+        self.heatsink_poly_draft.clear()
+
+    def is_near_heatsink_poly_start(
+        self,
+        x_mm: float,
+        y_mm: float,
+        viewport: Optional[BoardViewport] = None,
+        snap_px: float = 10.0,
+    ) -> bool:
+        """Return ``True`` if ``(x_mm, y_mm)`` is within ``snap_px`` of the first draft vertex.
+
+        Requires at least 3 draft vertices so snapping can close a valid polygon.
+        """
+        if len(self.heatsink_poly_draft) < 3:
+            return False
+        fx = float(x_mm)
+        fy = float(y_mm)
+        if not (math.isfinite(fx) and math.isfinite(fy)):
+            return False
+        tol_px = max(0.0, float(snap_px))
+        x0, y0 = self.heatsink_poly_draft[0]
+        if viewport is not None:
+            sx0, sy0 = viewport.world_to_screen(x0, y0)
+            px, py = viewport.world_to_screen(fx, fy)
+            return math.hypot(px - sx0, py - sy0) <= tol_px
+        # Fallback world-space snap matching BoardViewport's default 10 px/mm scale
+        return math.hypot(fx - x0, fy - y0) <= tol_px / 10.0
+
+    def finish_heatsink_poly(self, min_area_mm2: float = 0.05) -> Optional[Dict[str, Any]]:
+        """Finalize ``heatsink_poly_draft`` into a normalized polygon dict and clear the draft.
+
+        Returns ``None`` if fewer than 3 distinct vertices exist or if the
+        unsigned shoelace area is below ``min_area_mm2``.
+        """
+        raw_pts = list(self.heatsink_poly_draft)
+        self.heatsink_poly_draft.clear()
+        pts = _collapse_poly_points(raw_pts)
+        if pts is None or len(pts) < 3:
+            return None
+        if _polygon_area_mm2(pts) < max(1e-12, float(min_area_mm2)):
+            return None
+        return {"kind": "polygon", "points_mm": pts}
 
     def is_layer_visible(self, layer_idx: int) -> bool:
         """Return ``True`` if copper layer index ``layer_idx`` is visible."""
@@ -2550,24 +2740,47 @@ class BoardSelectionState:
         y_mm: float,
         tolerance_mm: float = 0.0,
     ) -> Optional[int]:
-        """Return the index of the custom heatsink rectangle under ``(x_mm, y_mm)``.
+        """Return the index of the custom heatsink region under ``(x_mm, y_mm)``.
 
-        On overlapping heatsink rectangles, prefers the smallest rectangle
-        (and the most recently added one on equal area).
+        Supports both rectangle regions and exact point-in-polygon hit-testing
+        for polygon regions. On overlapping heatsink regions, prefers the
+        smallest-area region (and the most recently added one on equal area).
         """
         tol = max(0.0, float(tolerance_mm))
         best_rank: Optional[Tuple[float, int]] = None
         best_idx: Optional[int] = None
         for idx, reg in enumerate(view_model.heatsink_regions):
-            x0 = float(reg["x_mm"])
-            y0 = float(reg["y_mm"])
-            w = float(reg["width_mm"])
-            h = float(reg["height_mm"])
-            if (x0 - tol) <= x_mm <= (x0 + w + tol) and (y0 - tol) <= y_mm <= (y0 + h + tol):
-                rank = (round(w * h, 6), -idx)
-                if best_rank is None or rank < best_rank:
-                    best_rank = rank
-                    best_idx = idx
+            if reg.get("kind") == "polygon" or "points_mm" in reg or "points" in reg:
+                outline = heatsink_region_outline_mm(reg)
+                if len(outline) < 3:
+                    continue
+                bx0, by0, bx1, by1 = _bbox_from_points(outline)
+                if (
+                    x_mm < bx0 - tol
+                    or x_mm > bx1 + tol
+                    or y_mm < by0 - tol
+                    or y_mm > by1 + tol
+                ):
+                    continue
+                hit = _point_in_polygon(x_mm, y_mm, outline) or (
+                    _point_to_polygon_edge_dist(x_mm, y_mm, outline) <= tol + 1e-9
+                )
+                if hit:
+                    area = _polygon_area_mm2(outline)
+                    rank = (round(area, 6), -idx)
+                    if best_rank is None or rank < best_rank:
+                        best_rank = rank
+                        best_idx = idx
+            else:
+                x0 = float(reg["x_mm"])
+                y0 = float(reg["y_mm"])
+                w = float(reg["width_mm"])
+                h = float(reg["height_mm"])
+                if (x0 - tol) <= x_mm <= (x0 + w + tol) and (y0 - tol) <= y_mm <= (y0 + h + tol):
+                    rank = (round(w * h, 6), -idx)
+                    if best_rank is None or rank < best_rank:
+                        best_rank = rank
+                        best_idx = idx
         return best_idx
 
     @staticmethod
@@ -2598,4 +2811,6 @@ __all__ = [
     "decimate_screen_points",
     "project_and_decimate_points",
     "normalize_drag_rect",
+    "heatsink_region_bbox_mm",
+    "heatsink_region_outline_mm",
 ]

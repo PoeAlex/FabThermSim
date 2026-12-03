@@ -205,6 +205,10 @@ python3 fabthermsim.py run board.xml --steady-state --pad U1.37=2.5W --out ./res
 python3 fabthermsim.py run board.xml --steady-state --pad U1.37=2.5W \\
   --use-heatsink --heatsink-rect 10,10,20,20 --out ./results
 
+# Run with an explicit connected-point polygon heatsink (x1,y1;x2,y2;... in mm)
+python3 fabthermsim.py run board.xml --steady-state --pad U1.37=2.5W \\
+  --use-heatsink --heatsink-poly "10,10;30,10;30,20;20,20;20,30;10,30" --out ./results
+
 # Run a DC current-flow Joule heating simulation
 python3 fabthermsim.py run board.xml --steady-state --current-flow "J1.1->U1.1,U1.2:12A" --out ./results
 
@@ -222,7 +226,9 @@ In the desktop GUI, the split workspace displays the board and stackup summary o
 
 - **Navigation & Overlays**: Scroll wheel zooms at the cursor; middle-drag or right-drag pans; press `F` or double-click empty space to fit the board. Toggle `F.Cu`, inner layers (`In*`), `B.Cu`, `Vias`, component `Labels`, and `Heatsink` overlays, or filter/zoom by net and reference/pin.
 - **Visual Pad Selection**: Click or drag a selection box on the board (hold `Shift` or `Ctrl` to add/toggle pads) to pre-select heat-source pads before opening **Configure & Run Simulation...**. Inside the simulation settings dialog, **Add Selected** and **Pick...** open a split **Visual Pad Picker** with a synchronized 2D board view and pad table.
-- **Interactive Heatsink Drawing**: Switch to **Draw Heatsink** on the toolbar and drag rectangles directly over the PCB to add `User.Eco1` thermal-pad heatsink regions (synchronized with **Define Heatsink Region(s)...**).
+- **Interactive Heatsink Drawing**:
+  - **Heatsink Rect**: Switch to **Heatsink Rect** on the toolbar and drag rectangles directly over the PCB to add `User.Eco1` rectangular thermal-pad heatsink regions.
+  - **Heatsink Poly (connected points)**: Switch to **Heatsink Poly** on the toolbar and click connected vertices on the PCB to draw an arbitrary polygon heatsink (click the highlighted start vertex, double-click, or press `Enter` to close; press `Backspace`/`Delete` or right-click to undo the last vertex; press `Esc` to cancel; right-drag still pans). Synchronized with **Define Heatsink Region(s)...** (which also accepts `x1,y1; x2,y2; x3,y3; ...` polygon coordinates).
 
 ## License
 

@@ -800,3 +800,199 @@ def test_make_lset_kicad_swig_noarg_fallback():
     lset = _make_lset(_FakePcb(), [0, 1, 31])
     assert lset.Contains(0) and lset.Contains(1) and lset.Contains(31)
 
+
+def test_polygon_heatsink_exact_scanline_physics_and_multilayer_maps(tmp_path):
+    """L-shaped polygon heatsink must mask only the 3 L-arms, leaving the 4th quadrant False."""
+    from fabthermsim.upstream_bridge import get_visualization
+
+    doc = _make_sample_doc(layer_count=4)
+    # Sample board spans X in [10, 50], Y-down in [10, 40].
+    # Define an L-shaped polygon covering 3 quadrants of [12, 32] x [12, 32]:
+    #   Q1 (top-left):     [12, 22] x [12, 22] -> True
+    #   Q2 (top-right):    [22, 32] x [12, 22] -> True
+    #   Q3 (bottom-left):  [12, 22] x [22, 32] -> True
+    #   Q4 (bottom-right): [22, 32] x [22, 32] -> False (empty quadrant of bbox!)
+    l_poly = [
+        [12.0, 12.0],
+        [32.0, 12.0],
+        [32.0, 22.0],
+        [22.0, 22.0],
+        [22.0, 32.0],
+        [12.0, 32.0],
+    ]
+    board = adapt_document_to_board(
+        doc,
+        heatsink_regions=[{"kind": "polygon", "points_mm": l_poly}],
+    )
+    assert any(getattr(d, "heatsink_polygon_mm", None) is not None for d in board.GetDrawings())
+
+    # Invalid polygons must raise ValueError
+    with pytest.raises(ValueError):
+        board.add_heatsink_polygon([[0.0, 0.0], [5.0, 0.0]])
+    with pytest.raises(ValueError):
+        board.add_heatsink_polygon([[0.0, 0.0], [5.0, 0.0], [10.0, 0.0]])
+
+    # Also test add_heatsink_region with rect + polygon forms
+    board_mixed = adapt_document_to_board(doc)
+    board_mixed.add_heatsink_region({"kind": "polygon", "points_mm": l_poly})
+    board_mixed.add_heatsink_region({"x_mm": 35.0, "y_mm": 15.0, "width_mm": 6.0, "height_mm": 6.0})
+    assert len(board_mixed.GetDrawings()) >= 2
+
+    geom = get_geometry_mapper()
+    hapi = get_headless_api()
+    copper_ids, layer_names = hapi._detect_copper_layers(board)
+    pads = [p for fp in board.Footprints() for p in fp.Pads()]
+
+    x_min, y_min, res = 10.0, 10.0, 0.5
+    rows, cols = 60, 80
+    settings = {"use_heatsink": True, "area_mode": "full"}
+
+    state = geom.build_geometry_state(
+        board=board,
+        copper_ids=copper_ids,
+        rows=rows,
+        cols=cols,
+        x_min=x_min,
+        y_min=y_min,
+        res=res,
+        settings=settings,
+        pads_list=pads,
+    )
+
+    def _cell(x_mm: float, y_mm: float) -> bool:
+        c = int((x_mm - x_min) / res)
+        r = int((y_mm - y_min) / res)
+        return bool(state.heatsink_mask[r, c])
+
+    # 3 covered arms of the L are True
+    assert _cell(17.25, 17.25) is True
+    assert _cell(27.25, 17.25) is True
+    assert _cell(17.25, 27.25) is True
+    # Empty 4th quadrant of the L's bounding box MUST be False
+    assert _cell(27.25, 27.25) is False
+    # Outside bounding box is False
+    assert _cell(40.25, 27.25) is False
+
+    # Verify create_multilayer_maps produces identical exact polygon H_map
+    _, _, H_map = geom.create_multilayer_maps(
+        board=board,
+        copper_ids=copper_ids,
+        rows=rows,
+        cols=cols,
+        x_min=x_min,
+        y_min=y_min,
+        res=res,
+        settings=settings,
+        k_fr4=1.0,
+        k_cu_layers=[100.0] * len(copper_ids),
+        pads_list=pads,
+    )
+    np.testing.assert_array_equal(H_map > 0.0, state.heatsink_mask)
+
+    # Verify mixed board preserves both polygon L-arms and rectangular heatsink
+    state_mixed = geom.build_geometry_state(
+        board=board_mixed,
+        copper_ids=copper_ids,
+        rows=rows,
+        cols=cols,
+        x_min=x_min,
+        y_min=y_min,
+        res=res,
+        settings=settings,
+        pads_list=pads,
+    )
+    r_q4, c_q4 = int((27.25 - y_min) / res), int((27.25 - x_min) / res)
+    r_rect, c_rect = int((18.25 - y_min) / res), int((38.25 - x_min) / res)
+    assert bool(state_mixed.heatsink_mask[r_q4, c_q4]) is False
+    assert bool(state_mixed.heatsink_mask[r_rect, c_rect]) is True
+
+    # Verify visualization.save_preview_image runs cleanly with polygon heatsink
+    from types import SimpleNamespace
+
+    vis = get_visualization()
+    vis_settings = {"use_heatsink": True, "area_mode": "full", "res": 0.5}
+    grid_spec = SimpleNamespace(
+        actual_res_mm=res,
+        x_min_mm=x_min,
+        y_min_mm=y_min,
+        rows=rows,
+        cols=cols,
+    )
+    preview_path = vis.save_preview_image(
+        board,
+        copper_ids,
+        board.GetBoundingBox(),
+        pads,
+        vis_settings,
+        layer_names,
+        board.get_stackup_info(),
+        geom.get_pad_pixels,
+        geom.create_multilayer_maps,
+        lambda _b, cids, _si, _s: {"copper_thickness_mm_used": [0.035] * len(cids)},
+        out_dir=str(tmp_path),
+        open_file=False,
+        geometry_state=state,
+        grid_spec=grid_spec,
+    )
+    assert preview_path is not None and Path(preview_path).is_file()
+
+
+def test_native_ipc2581_eco1_polygon_rasterized_exactly():
+    """Native User.Eco1 polygon in IPC2581Document must not overfill its bounding box."""
+    base = _make_sample_doc(layer_count=2)
+    # L-shape in Y-up: X in [12, 32], Y in [-32, -12] -> Y-down: [12, 32] x [12, 32]
+    # Empty 4th quadrant in Y-down is [22, 32] x [22, 32] (Y-up: [-32, -22])
+    l_yup = Polygon2D(
+        points=(
+            Point2D(12.0, -12.0),
+            Point2D(32.0, -12.0),
+            Point2D(32.0, -22.0),
+            Point2D(22.0, -22.0),
+            Point2D(22.0, -32.0),
+            Point2D(12.0, -32.0),
+        )
+    )
+    doc = IPC2581Document(
+        step_name=base.step_name,
+        source_path=base.source_path,
+        layers=base.layers,
+        stackup=base.stackup,
+        board_outline=base.board_outline,
+        board_bbox=base.board_bbox,
+        components=base.components,
+        pads=base.pads,
+        traces=base.traces,
+        arcs=base.arcs,
+        vias=base.vias,
+        zones=base.zones,
+        nets=base.nets,
+        eco1_shapes=(
+            IPC2581DocumentShape(
+                layer_ref="User.Eco1",
+                kind="POLYGON",
+                bbox=BoundingBox(12.0, -32.0, 32.0, -12.0),
+                polygon=l_yup,
+                filled=True,
+            ),
+        ),
+    )
+    board = adapt_document_to_board(doc)
+    geom = get_geometry_mapper()
+    hapi = get_headless_api()
+    copper_ids, _ = hapi._detect_copper_layers(board)
+    state = geom.build_geometry_state(
+        board=board,
+        copper_ids=copper_ids,
+        rows=60,
+        cols=80,
+        x_min=10.0,
+        y_min=10.0,
+        res=0.5,
+        settings={"use_heatsink": True, "area_mode": "full"},
+        pads_list=[],
+    )
+    assert bool(state.heatsink_mask[int((17.25 - 10.0) / 0.5), int((17.25 - 10.0) / 0.5)]) is True
+    assert bool(state.heatsink_mask[int((17.25 - 10.0) / 0.5), int((27.25 - 10.0) / 0.5)]) is True
+    assert bool(state.heatsink_mask[int((27.25 - 10.0) / 0.5), int((17.25 - 10.0) / 0.5)]) is True
+    assert bool(state.heatsink_mask[int((27.25 - 10.0) / 0.5), int((27.25 - 10.0) / 0.5)]) is False
+

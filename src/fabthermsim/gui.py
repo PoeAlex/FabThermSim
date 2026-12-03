@@ -13,6 +13,7 @@ environments succeeds without ``wx`` installed.
 from __future__ import annotations
 
 import argparse
+import copy
 import os
 from pathlib import Path
 import sys
@@ -138,7 +139,7 @@ class StandaloneThermalController:
         self.board_path: Optional[str] = None
         self.document: Optional[IPC2581Document] = None
         self.board: Optional[Any] = None
-        self.heatsink_regions: List[Dict[str, float]] = []
+        self.heatsink_regions: List[Dict[str, Any]] = []
         self.stackup_override: Optional[Dict[str, Any]] = None
 
         self.copper_ids: List[int] = []
@@ -313,7 +314,7 @@ class StandaloneThermalController:
     def set_heatsink_regions(
         self, regions: Sequence[api.HeatsinkRegionInput]
     ) -> Dict[str, Any]:
-        """Replace custom heatsink rectangles on the loaded board and refresh metadata."""
+        """Replace custom heatsink rectangles/polygons on the loaded board and refresh metadata."""
         if self.board is None:
             raise RuntimeError("Load a PCB file before defining heatsink regions.")
 
@@ -339,7 +340,7 @@ class StandaloneThermalController:
     def add_heatsink_region(
         self, region: api.HeatsinkRegionInput
     ) -> Dict[str, Any]:
-        """Append one custom heatsink rectangle and refresh the loaded board."""
+        """Append one custom heatsink rectangle or polygon and refresh the loaded board."""
         norm = api.normalize_heatsink_regions([region])
         return self.set_heatsink_regions(list(self.heatsink_regions) + norm)
 
@@ -565,20 +566,20 @@ def create_heatsink_regions_dialog_class(wx: Any) -> type:
     """Create the ``HeatsinkRegionsDialog`` subclass bound to ``wx``."""
 
     class HeatsinkRegionsDialog(wx.Dialog):
-        """Modal dialog for defining rectangular ``User.Eco1`` heatsink regions."""
+        """Modal dialog for defining rectangular and polygonal ``User.Eco1`` heatsink regions."""
 
         def __init__(
             self,
             parent: Any,
-            initial_regions: Sequence[Dict[str, float]],
+            initial_regions: Sequence[Dict[str, Any]],
             board_bbox_mm: Tuple[float, float, float, float],
             native_eco1_count: int = 0,
         ) -> None:
             style = getattr(wx, "DEFAULT_DIALOG_STYLE", 0) | getattr(wx, "RESIZE_BORDER", 0)
             super().__init__(parent, title="Define Heatsink Region(s)", style=style)
 
-            self._regions: List[Dict[str, float]] = [
-                dict(r) for r in api.normalize_heatsink_regions(initial_regions)
+            self._regions: List[Dict[str, Any]] = [
+                copy.deepcopy(r) for r in api.normalize_heatsink_regions(initial_regions)
             ]
             self._board_bbox = board_bbox_mm
             bx0, by0, bw, bh = board_bbox_mm
@@ -593,10 +594,10 @@ def create_heatsink_regions_dialog_class(wx: Any) -> type:
 
             self.region_list = wx.ListCtrl(self, style=getattr(wx, "LC_REPORT", 0))
             for idx, (col_name, width) in enumerate(
-                [("X (mm)", 100), ("Y (mm)", 100), ("Width (mm)", 110), ("Height (mm)", 110)]
+                [("Type", 75), ("Geometry", 190), ("Bounds / Size (mm)", 225)]
             ):
                 self.region_list.InsertColumn(idx, col_name, width=width)
-            self.region_list.SetMinSize((440, 160))
+            self.region_list.SetMinSize((490, 160))
             sizer.Add(self.region_list, 1, wx.EXPAND | wx.LEFT | wx.RIGHT, 10)
 
             form = wx.BoxSizer(wx.HORIZONTAL)
@@ -619,8 +620,26 @@ def create_heatsink_regions_dialog_class(wx: Any) -> type:
                 form.Add(ctrl, 1, wx.EXPAND | wx.RIGHT, 8)
             sizer.Add(form, 0, wx.EXPAND | wx.ALL, 10)
 
+            poly_form = wx.BoxSizer(wx.HORIZONTAL)
+            poly_form.Add(
+                wx.StaticText(self, label="Polygon (x,y;...):"),
+                0,
+                wx.ALIGN_CENTER_VERTICAL | wx.RIGHT,
+                6,
+            )
+            self.txt_poly = wx.TextCtrl(self, value="")
+            if hasattr(self.txt_poly, "SetToolTip"):
+                self.txt_poly.SetToolTip(
+                    "Semicolon-separated vertices in mm: x1,y1; x2,y2; x3,y3; ..."
+                )
+            poly_form.Add(self.txt_poly, 1, wx.EXPAND | wx.RIGHT, 8)
+            self.btn_add_poly = wx.Button(self, label="Add Polygon")
+            self.btn_add_poly.Bind(wx.EVT_BUTTON, self._on_add_polygon)
+            poly_form.Add(self.btn_add_poly, 0)
+            sizer.Add(poly_form, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+
             action_row = wx.BoxSizer(wx.HORIZONTAL)
-            btn_add = wx.Button(self, label="Add Region")
+            btn_add = wx.Button(self, label="Add Rect")
             btn_add.Bind(wx.EVT_BUTTON, self._on_add_region)
             btn_preset = wx.Button(self, label="Full Board Preset")
             btn_preset.Bind(wx.EVT_BUTTON, self._on_full_board_preset)
@@ -643,7 +662,7 @@ def create_heatsink_regions_dialog_class(wx: Any) -> type:
             sizer.Add(btn_row, 0, wx.EXPAND | wx.ALL, 10)
 
             self.SetSizer(sizer)
-            self.SetSize((520, 390))
+            self.SetSize((560, 440))
             self.Center()
             self._render_regions()
 
@@ -651,10 +670,26 @@ def create_heatsink_regions_dialog_class(wx: Any) -> type:
             try:
                 self.region_list.DeleteAllItems()
                 for idx, reg in enumerate(self._regions):
-                    self.region_list.InsertItem(idx, f"{reg['x_mm']:.3f}")
-                    self.region_list.SetItem(idx, 1, f"{reg['y_mm']:.3f}")
-                    self.region_list.SetItem(idx, 2, f"{reg['width_mm']:.3f}")
-                    self.region_list.SetItem(idx, 3, f"{reg['height_mm']:.3f}")
+                    if reg.get("kind") == "polygon" or "points_mm" in reg or "points" in reg:
+                        pts = reg.get("points_mm") or reg.get("points") or []
+                        bx0, by0, bx1, by1 = api.heatsink_region_bbox_mm(reg)
+                        self.region_list.InsertItem(idx, "Polygon")
+                        self.region_list.SetItem(idx, 1, f"{len(pts)} pts")
+                        self.region_list.SetItem(
+                            idx,
+                            2,
+                            f"X=[{bx0:.2f}, {bx1:.2f}], Y=[{by0:.2f}, {by1:.2f}]",
+                        )
+                    else:
+                        self.region_list.InsertItem(idx, "Rect")
+                        self.region_list.SetItem(
+                            idx, 1, f"{reg['x_mm']:.3f}, {reg['y_mm']:.3f}"
+                        )
+                        self.region_list.SetItem(
+                            idx,
+                            2,
+                            f"{reg['width_mm']:.3f} x {reg['height_mm']:.3f} mm",
+                        )
             except Exception:
                 pass
 
@@ -672,6 +707,18 @@ def create_heatsink_regions_dialog_class(wx: Any) -> type:
                 wx.MessageBox(str(exc), "Invalid Heatsink Region")
                 return
             self._regions.extend(norm)
+            self._render_regions()
+
+        def _on_add_polygon(self, event: Any) -> None:
+            _ = event
+            from .cli import _CliUsageError, _parse_heatsink_poly_spec
+
+            try:
+                poly = _parse_heatsink_poly_spec(self.txt_poly.GetValue())
+            except (_CliUsageError, ValueError) as exc:
+                wx.MessageBox(str(exc), "Invalid Heatsink Region")
+                return
+            self._regions.append(poly)
             self._render_regions()
 
         def _on_full_board_preset(self, event: Any) -> None:
@@ -728,9 +775,9 @@ def create_heatsink_regions_dialog_class(wx: Any) -> type:
             except Exception:
                 pass
 
-        def get_regions(self) -> List[Dict[str, float]]:
-            """Return copies of configured heatsink region dictionaries."""
-            return [dict(r) for r in self._regions]
+        def get_regions(self) -> List[Dict[str, Any]]:
+            """Return deep copies of configured heatsink region dictionaries."""
+            return [copy.deepcopy(r) for r in self._regions]
 
     return HeatsinkRegionsDialog
 
@@ -935,7 +982,7 @@ def create_main_frame_class(wx: Any) -> type:
             if summary.get("total_eco1_count", 0) == 0:
                 self.lbl_heatsink_hint.SetLabel(
                     "Tip: No User.Eco1 thermal-pad shapes detected in IPC-2581. "
-                    "Use 'Draw Heatsink' on the 2D board or 'Define Heatsink Region(s)...'."
+                    "Use 'Heatsink Rect' or 'Heatsink Poly' on the 2D board, or 'Define Heatsink Region(s)...'."
                 )
             else:
                 self.lbl_heatsink_hint.SetLabel(
@@ -963,13 +1010,13 @@ def create_main_frame_class(wx: Any) -> type:
             _ = pads
             self._update_selected_pads_label()
 
-        def _on_viewer_heatsink_added(self, rect: Dict[str, float]) -> None:
+        def _on_viewer_heatsink_added(self, region: Dict[str, Any]) -> None:
             if self.controller.board is None:
                 return
-            self.controller.add_heatsink_region(rect)
+            self.controller.add_heatsink_region(region)
             self.refresh_summary(fit_board=False)
 
-        def _on_viewer_heatsink_changed(self, regions: List[Dict[str, float]]) -> None:
+        def _on_viewer_heatsink_changed(self, regions: List[Dict[str, Any]]) -> None:
             if self.controller.board is None:
                 return
             if regions != self.controller.heatsink_regions:
@@ -1152,14 +1199,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         metavar="X,Y,W,H",
         help="Initial User.Eco1 heatsink rectangle in KiCad Y-down mm.",
     )
+    parser.add_argument(
+        "--heatsink-poly",
+        action="append",
+        metavar="X1,Y1;X2,Y2;...",
+        help="Initial User.Eco1 heatsink polygon vertices in KiCad Y-down mm.",
+    )
     args = parser.parse_args(argv)
 
-    regions: Optional[List[Dict[str, float]]] = None
-    if args.heatsink_rect:
-        from .cli import _CliUsageError, _parse_heatsink_rect_spec
+    regions: Optional[List[Dict[str, Any]]] = None
+    if args.heatsink_rect or args.heatsink_poly:
+        from .cli import _CliUsageError, _parse_heatsink_regions
 
         try:
-            regions = [_parse_heatsink_rect_spec(s) for s in args.heatsink_rect]
+            regions = _parse_heatsink_regions(args)
         except _CliUsageError as exc:
             sys.stderr.write(f"Error: {exc}\n")
             return 2

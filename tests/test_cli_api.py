@@ -572,3 +572,95 @@ def test_cli_subprocess_without_pcbnew(board_xml: Path):
     assert payload["command"] == "inspect"
     assert payload["capabilities"]["pcbnew_shim_active"] if "pcbnew_shim_active" in payload["capabilities"] else True
     assert payload["stackup"]["layer_count"] == 4
+
+
+def test_polygon_heatsink_api_normalization_and_cli_simulation(
+    board_xml: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    """Verify polygon heatsink normalization, bbox/area helpers, API, and CLI --heatsink-poly."""
+    # 1. Mixed rect + polygon normalization (backwards compatible rect dict + polygon variants)
+    l_pts = [
+        [10.0, -25.0],
+        [30.0, -25.0],
+        [30.0, -15.0],
+        [20.0, -15.0],
+        [20.0, -5.0],
+        [10.0, -5.0],
+    ]
+    norm = api.normalize_heatsink_regions(
+        [
+            {"x_mm": 1.0, "y_mm": -10.0, "width_mm": 5.0, "height_mm": 4.0},
+            (2.0, -8.0, 3.0, 2.0),
+            {"kind": "polygon", "points_mm": l_pts},
+            {"points": [(0, 0), (4, 0), (4, 4), (0, 0)]},
+            [(0, 0), (6, 0), (0, 6)],
+        ]
+    )
+    assert norm[0] == {"x_mm": 1.0, "y_mm": -10.0, "width_mm": 5.0, "height_mm": 4.0}
+    assert norm[1] == {"x_mm": 2.0, "y_mm": -8.0, "width_mm": 3.0, "height_mm": 2.0}
+    assert norm[2] == {"kind": "polygon", "points_mm": l_pts}
+    assert norm[3] == {"kind": "polygon", "points_mm": [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0]]}
+    assert norm[4] == {"kind": "polygon", "points_mm": [[0.0, 0.0], [6.0, 0.0], [0.0, 6.0]]}
+
+    assert api.heatsink_region_bbox_mm(norm[2]) == pytest.approx((10.0, -25.0, 30.0, -5.0))
+    assert api.heatsink_region_area_mm2(norm[2]) == pytest.approx(300.0)
+    assert api.heatsink_region_bbox_mm(norm[0]) == pytest.approx((1.0, -10.0, 6.0, -6.0))
+    assert api.heatsink_region_area_mm2(norm[0]) == pytest.approx(20.0)
+
+    # Invalid polygons must raise ValueError
+    with pytest.raises(ValueError):
+        api.normalize_heatsink_regions([{"kind": "polygon", "points_mm": [[0, 0], [1, 0]]}])
+    with pytest.raises(ValueError):
+        api.normalize_heatsink_regions([{"kind": "polygon", "points_mm": [[0, 0], [5, 0], [10, 0]]}])
+    with pytest.raises(ValueError):
+        api.normalize_heatsink_regions([{"kind": "polygon", "points_mm": [[0, 0], [float("nan"), 1], [1, 1]]}])
+
+    # 2. inspect_board & validate_job recognize polygon heatsink on User.Eco1
+    insp = api.inspect_board(board_xml, heatsink_regions=[norm[2]])
+    assert insp["thermal_pad_eco1"]["present"] is True
+    assert insp["thermal_pad_eco1"]["shape_count"] >= 1
+
+    val = api.validate_job(
+        board_xml,
+        {"power_pads": [{"name": "U1.37", "power": 2.0}], "use_heatsink": True},
+        heatsink_regions=[norm[2]],
+    )
+    assert val["valid"] is True
+
+    # 3. Bad --heatsink-poly syntax -> exit 2
+    for bad_spec in ("0,0;10,0", "0,0;5,0;10,0", "0,0;abc,1;2,2"):
+        rc_bad = cli.main(
+            ["run", str(board_xml), "--pad", "U1.37=2W", "--heatsink-poly", bad_spec]
+        )
+        assert rc_bad == 2
+        err_json = json.loads(capsys.readouterr().out)
+        assert err_json["status"] == "validation_error"
+
+    # 4. Steady-state simulation via CLI with --heatsink-poly runs cleanly
+    out_poly = tmp_path / "cli_poly_run"
+    rc = cli.main(
+        [
+            "run",
+            str(board_xml),
+            "--pad",
+            "U1.37=2.5W",
+            "--heatsink-poly",
+            "10,-25;30,-25;30,-15;20,-15;20,-5;10,-5",
+            "--sink-mode",
+            "heatsink",
+            "--heatsink-rth",
+            "3.5",
+            "--res",
+            "1.0",
+            "--no-plots",
+            "--no-html",
+            "--out",
+            str(out_poly),
+        ]
+    )
+    assert rc == 0
+    run_json = json.loads(capsys.readouterr().out)
+    assert run_json["status"] == "ok"
+    assert run_json["heatsink"]["enabled"] is True
+    assert run_json["temperatures"]["max_c"] > 25.0
+    assert (out_poly / "summary.json").is_file()

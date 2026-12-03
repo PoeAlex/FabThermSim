@@ -1078,3 +1078,89 @@ def test_polygon_decimation_and_precomputed_bboxes():
 
     eco = Eco1RegionItem(x_mm=2.0, y_mm=-10.0, width_mm=8.0, height_mm=4.0)
     assert eco.bbox_mm == pytest.approx((2.0, -10.0, 10.0, -6.0))
+
+
+def test_heatsink_polygon_draft_helpers_and_exact_hit_testing():
+    """Verify polygon heatsink mode, draft helpers, normalization, and exact point-in-polygon hit-test."""
+    from fabthermsim.board_view_model import (
+        VALID_INTERACTION_MODES,
+        heatsink_region_bbox_mm,
+        heatsink_region_outline_mm,
+    )
+
+    assert "draw_heatsink_poly" in VALID_INTERACTION_MODES
+
+    board, copper_ids, layer_names = _build_custom_hit_test_board()
+    vm = BoardViewModel.from_board(board, copper_ids, layer_names)
+    state = BoardSelectionState.from_view_model(vm)
+    vp = BoardViewport(center_x_mm=20.0, center_y_mm=-20.0, scale_px_per_mm=10.0, canvas_w=800, canvas_h=600)
+
+    state.set_mode("draw_heatsink_poly")
+    assert state.mode == "draw_heatsink_poly"
+
+    # Cannot finish or snap with < 3 points
+    state.add_heatsink_poly_point(10.0, -30.0)
+    state.add_heatsink_poly_point(30.0, -30.0)
+    assert state.is_near_heatsink_poly_start(10.1, -30.1, viewport=vp, snap_px=10.0) is False
+    assert state.finish_heatsink_poly() is None
+    assert state.heatsink_poly_draft == []
+
+    # Build an L-shaped polygon covering 3 quadrants of [10, 30] x [-30, -10]
+    # Empty 4th quadrant is [20, 30] x [-20, -10]
+    l_pts = [
+        (10.0, -30.0),
+        (30.0, -30.0),
+        (30.0, -20.0),
+        (20.0, -20.0),
+        (20.0, -10.0),
+        (10.0, -10.0),
+    ]
+    for pt in l_pts:
+        state.add_heatsink_poly_point(*pt)
+    state.add_heatsink_poly_point(99.0, -99.0)
+    assert state.undo_heatsink_poly_point() == (99.0, -99.0)
+    assert len(state.heatsink_poly_draft) == 6
+
+    # Snap check near start point (10, -30) at 10 px/mm (10 px = 1.0 mm)
+    assert state.is_near_heatsink_poly_start(10.5, -29.5, viewport=vp, snap_px=10.0) is True
+    assert state.is_near_heatsink_poly_start(15.0, -25.0, viewport=vp, snap_px=10.0) is False
+    assert state.is_near_heatsink_poly_start(10.5, -29.5, viewport=None, snap_px=10.0) is True
+
+    poly_region = state.finish_heatsink_poly(min_area_mm2=0.05)
+    assert poly_region is not None
+    assert poly_region["kind"] == "polygon"
+    assert len(poly_region["points_mm"]) == 6
+    assert state.heatsink_poly_draft == []
+
+    # Switching away from draw_heatsink_poly clears draft
+    state.add_heatsink_poly_point(1.0, -1.0)
+    state.set_mode("select_pads")
+    assert state.heatsink_poly_draft == []
+
+    # Collinear draft yields None and clears draft
+    state.set_mode("draw_heatsink_poly")
+    state.add_heatsink_poly_point(0.0, 0.0)
+    state.add_heatsink_poly_point(5.0, 0.0)
+    state.add_heatsink_poly_point(10.0, 0.0)
+    assert state.finish_heatsink_poly() is None
+    assert state.heatsink_poly_draft == []
+
+    # Bbox and outline helpers
+    assert heatsink_region_bbox_mm(poly_region) == pytest.approx((10.0, -30.0, 30.0, -10.0))
+    assert len(heatsink_region_outline_mm(poly_region)) == 6
+    rect_region = {"x_mm": 12.0, "y_mm": -28.0, "width_mm": 4.0, "height_mm": 4.0}
+    assert heatsink_region_bbox_mm(rect_region) == pytest.approx((12.0, -28.0, 16.0, -24.0))
+    assert len(heatsink_region_outline_mm(rect_region)) == 4
+
+    # Mixed update_heatsink_regions + exact point-in-polygon hit-testing
+    vm.update_heatsink_regions([poly_region, rect_region])
+    assert len(vm.heatsink_regions) == 2
+
+    # Inside covered L arms (top-left, top-right, bottom-left) -> hits polygon (idx 0)
+    assert state.hit_test_heatsink(vm, 18.0, -25.0) == 0
+    assert state.hit_test_heatsink(vm, 25.0, -25.0) == 0
+    assert state.hit_test_heatsink(vm, 15.0, -15.0) == 0
+    # Inside smaller overlapping rect -> prefers smaller area (idx 1)
+    assert state.hit_test_heatsink(vm, 14.0, -26.0) == 1
+    # Inside the empty 4th quadrant of the L's bounding box -> MUST NOT hit!
+    assert state.hit_test_heatsink(vm, 25.0, -15.0) is None

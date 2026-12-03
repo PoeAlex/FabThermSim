@@ -573,6 +573,9 @@ class _FakeWx:
     EVT_SPINCTRLDOUBLE = "EVT_SPINCTRLDOUBLE"
     EVT_TEXT = "EVT_TEXT"
     EVT_TIMER = "EVT_TIMER"
+    WXK_RETURN = 13
+    WXK_ESCAPE = 27
+    WXK_BACK = 8
 
     adv = _FakeWxAdv
     _active_app = None
@@ -983,3 +986,88 @@ def test_visual_pad_picker_wired_for_heat_sources_and_current_heating(
     assert dlg.current_flows[0]["from_pads"][0]["pad_key"] == j1_1_desc["pad_key"]
     assert dlg.current_flows[0]["to_pads"][0]["pad_key"] == u1_1_desc["pad_key"]
     dlg.close_callback()
+
+
+def test_heatsink_regions_dialog_mixed_rect_and_polygon(
+    fake_wx: _FakeWx, gui_board_xml: Path
+):
+    HsDialog = gui.create_heatsink_regions_dialog_class(fake_wx)
+    hs_dlg = HsDialog(
+        None,
+        initial_regions=[
+            {"x_mm": 2.0, "y_mm": -28.0, "width_mm": 8.0, "height_mm": 6.0},
+            {
+                "kind": "polygon",
+                "points_mm": [[12.0, -25.0], [28.0, -25.0], [28.0, -15.0], [20.0, -15.0], [20.0, -8.0], [12.0, -8.0]],
+            },
+        ],
+        board_bbox_mm=(0.0, -30.0, 40.0, 30.0),
+        native_eco1_count=0,
+    )
+
+    assert len(hs_dlg.region_list._items) == 2
+    assert hs_dlg.region_list._items[0][0] == "Rect"
+    assert hs_dlg.region_list._items[1][0] == "Polygon"
+    assert "6 pts" in hs_dlg.region_list._items[1][1]
+
+    # Add a triangle polygon via text coordinates
+    hs_dlg.txt_poly.SetValue("30,-20; 38,-20; 34,-10")
+    hs_dlg._on_add_polygon(None)
+    regs = hs_dlg.get_regions()
+    assert len(regs) == 3
+    assert regs[2]["kind"] == "polygon"
+    assert len(regs[2]["points_mm"]) == 3
+    assert hs_dlg.region_list._items[2][0] == "Polygon"
+
+    # Invalid polygon text shows error MessageBox without adding
+    hs_dlg.txt_poly.SetValue("1,2; 3,4")
+    hs_dlg._on_add_polygon(None)
+    assert len(hs_dlg.get_regions()) == 3
+    assert any("Invalid Heatsink Region" in cap for cap, _ in fake_wx.messages)
+
+    # Remove the rect row and verify both polygons remain
+    hs_dlg.region_list.Select(0, True)
+    hs_dlg._on_remove_selected(None)
+    regs_after = hs_dlg.get_regions()
+    assert len(regs_after) == 2
+    assert all(r["kind"] == "polygon" for r in regs_after)
+    hs_dlg.Destroy()
+
+
+def test_main_frame_heatsink_poly_draw_syncs_controller_and_settings(
+    fake_wx: _FakeWx, gui_board_xml: Path
+):
+    ctrl = gui.StandaloneThermalController(wx_module=fake_wx)
+    ctrl.load_file(gui_board_xml)
+    FrameCls = gui.create_main_frame_class(fake_wx)
+    frame = FrameCls(ctrl)
+
+    frame.board_viewer.set_mode("draw_heatsink_poly")
+    l_pts = [
+        (5.0, -25.0),
+        (25.0, -25.0),
+        (25.0, -15.0),
+        (15.0, -15.0),
+        (15.0, -5.0),
+        (5.0, -5.0),
+    ]
+    for wx_mm, wy_mm in l_pts:
+        px, py = frame.board_viewer.canvas.viewport.world_to_screen(wx_mm, wy_mm)
+        frame.board_viewer.canvas._on_left_down(_mouse_ev(px, py))
+        frame.board_viewer.canvas._on_left_up(_mouse_ev(px, py))
+
+    # Close via Enter key
+    frame.board_viewer.canvas._on_key_down(
+        SimpleNamespace(GetKeyCode=lambda: fake_wx.WXK_RETURN, Skip=lambda: None)
+    )
+
+    assert len(ctrl.heatsink_regions) == 1
+    assert ctrl.heatsink_regions[0]["kind"] == "polygon"
+    assert len(ctrl.heatsink_regions[0]["points_mm"]) == 6
+    assert ctrl.board_summary["custom_heatsink_count"] == 1
+    assert ctrl.board_summary["total_eco1_count"] == 1
+
+    dlg = ctrl.open_settings_dialog(parent_window=frame)
+    assert dlg.chk_heatsink.GetValue() is True
+    dlg.close_callback()
+    frame._on_close(None)

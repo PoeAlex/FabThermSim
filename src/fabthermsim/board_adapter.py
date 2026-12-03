@@ -852,10 +852,21 @@ class ZONE:
 class PCB_SHAPE:
     """Duck-typed ``pcbnew.PCB_SHAPE`` drawing (used for ``User.Eco1`` thermal pads)."""
 
-    def __init__(self, layer_id: int, bbox: Any, shape_name: str = "RECT") -> None:
+    def __init__(
+        self,
+        layer_id: int,
+        bbox: Any,
+        shape_name: str = "RECT",
+        heatsink_polygon_mm: Optional[Sequence[Sequence[float]]] = None,
+    ) -> None:
         self._layer = int(layer_id)
         self._bbox = bbox
         self._shape_name = str(shape_name)
+        self.heatsink_polygon_mm: Optional[Tuple[Tuple[float, float], ...]] = (
+            tuple((float(p[0]), float(p[1])) for p in heatsink_polygon_mm)
+            if heatsink_polygon_mm is not None and len(heatsink_polygon_mm) >= 3
+            else None
+        )
 
     def GetLayer(self) -> int:
         return self._layer
@@ -865,6 +876,17 @@ class PCB_SHAPE:
 
     def GetShape(self) -> str:
         return self._shape_name
+
+    def GetPolyShape(self) -> Any:
+        """Return a ``SHAPE_POLY_SET`` in KiCad internal units for polygon shapes."""
+        pcb = _active_pcbnew()
+        poly_set = pcb.SHAPE_POLY_SET()
+        if self.heatsink_polygon_mm and len(self.heatsink_polygon_mm) >= 3:
+            chain = pcb.SHAPE_LINE_CHAIN()
+            for x_mm, y_mm in self.heatsink_polygon_mm:
+                chain.Append(_mm_to_iu(x_mm), _mm_to_iu(y_mm))
+            poly_set.AddOutline(chain)
+        return poly_set
 
     def GetStart(self) -> Any:
         return self._bbox.GetOrigin()
@@ -1176,6 +1198,48 @@ def _resolve_heatsink_bbox_ydown(shape: IPC2581DocumentShape) -> Any:
     )
 
 
+def _normalize_heatsink_polygon_points_mm(
+    points_mm: Sequence[Sequence[float]],
+) -> Tuple[Tuple[float, float], ...]:
+    """Validate and normalize Y-down polygon vertices ``((x0, y0), ...)`` in mm."""
+    if isinstance(points_mm, (str, bytes)) or not isinstance(points_mm, Sequence):
+        raise ValueError("Heatsink polygon points_mm must be a sequence of (x_mm, y_mm) pairs.")
+
+    pts: List[Tuple[float, float]] = []
+    for idx, pt in enumerate(points_mm):
+        if isinstance(pt, (str, bytes)) or not isinstance(pt, Sequence) or len(pt) != 2:
+            raise ValueError(
+                f"Heatsink polygon vertex #{idx} must be a 2-element (x_mm, y_mm) pair."
+            )
+        vx = float(pt[0])
+        vy = float(pt[1])
+        if not (math.isfinite(vx) and math.isfinite(vy)):
+            raise ValueError(
+                f"Heatsink polygon vertex #{idx} coordinates must be finite numbers."
+            )
+        if not pts or (abs(vx - pts[-1][0]) > 1e-12 or abs(vy - pts[-1][1]) > 1e-12):
+            pts.append((vx, vy))
+
+    if len(pts) >= 2 and abs(pts[-1][0] - pts[0][0]) <= 1e-12 and abs(pts[-1][1] - pts[0][1]) <= 1e-12:
+        pts.pop()
+
+    if len(pts) < 3:
+        raise ValueError(
+            f"Heatsink polygon must have at least 3 distinct vertices (got {len(pts)})."
+        )
+
+    area2 = 0.0
+    n = len(pts)
+    for i in range(n):
+        x0, y0 = pts[i]
+        x1, y1 = pts[(i + 1) % n]
+        area2 += x0 * y1 - x1 * y0
+    if 0.5 * abs(area2) <= 1e-12:
+        raise ValueError("Heatsink polygon has zero area (collinear or degenerate vertices).")
+
+    return tuple(pts)
+
+
 class IPC2581Board:
     """Duck-typed KiCad ``BOARD`` backed by an ``IPC2581Document``.
 
@@ -1183,10 +1247,11 @@ class IPC2581Board:
     ----------
     document : IPC2581Document
         Parsed IPC-2581 PCB document in Y-up millimeters.
-    heatsink_regions : sequence of dict or tuple, optional
-        Optional programmatic heatsink/thermal-pad rectangles in KiCad Y-down
-        board millimeters: ``{"x_mm", "y_mm", "width_mm", "height_mm"}`` or
-        ``(x_mm, y_mm, width_mm, height_mm)``.
+    heatsink_regions : sequence of dict or tuple or point sequence, optional
+        Optional programmatic heatsink/thermal-pad rectangles or polygons in
+        KiCad Y-down board millimeters: ``{"x_mm", "y_mm", "width_mm", "height_mm"}``,
+        ``(x_mm, y_mm, width_mm, height_mm)``, or
+        ``{"kind": "polygon", "points_mm": [[x0, y0], ...]}``.
     stackup_override : dict, optional
         Optional overrides for ``board_thickness_mm``, ``copper_thickness_mm``,
         or ``dielectric_gaps_mm``.
@@ -1195,7 +1260,9 @@ class IPC2581Board:
     def __init__(
         self,
         document: IPC2581Document,
-        heatsink_regions: Optional[Sequence[Union[Dict[str, Any], Tuple[float, float, float, float]]]] = None,
+        heatsink_regions: Optional[
+            Sequence[Union[Dict[str, Any], Tuple[float, float, float, float], Sequence[Sequence[float]]]]
+        ] = None,
         stackup_override: Optional[Dict[str, Any]] = None,
     ) -> None:
         pcb = _active_pcbnew()
@@ -1465,25 +1532,27 @@ class IPC2581Board:
         # 7. Drawings (Eco1_User from IPC-2581 + programmatic heatsink_regions)
         self._drawings: List[PCB_SHAPE] = []
         for shape in document.eco1_shapes:
+            poly_pts_ydown: Optional[Tuple[Tuple[float, float], ...]] = None
+            if (
+                shape.filled
+                and shape.polygon is not None
+                and len(shape.polygon.points) >= 3
+                and (shape.kind != "RECT" or abs(shape.rotation_deg % 90.0) > 1e-6)
+            ):
+                poly_pts_ydown = tuple(
+                    (float(p.x_mm), -float(p.y_mm)) for p in shape.polygon.points
+                )
             self._drawings.append(
                 PCB_SHAPE(
                     layer_id=eco1_id,
                     bbox=_resolve_heatsink_bbox_ydown(shape),
                     shape_name=shape.kind,
+                    heatsink_polygon_mm=poly_pts_ydown,
                 )
             )
         if heatsink_regions:
             for region in heatsink_regions:
-                if isinstance(region, dict):
-                    self.add_heatsink_region(
-                        float(region["x_mm"]),
-                        float(region["y_mm"]),
-                        float(region["width_mm"]),
-                        float(region["height_mm"]),
-                    )
-                else:
-                    x_mm, y_mm, w_mm, h_mm = region
-                    self.add_heatsink_region(float(x_mm), float(y_mm), float(w_mm), float(h_mm))
+                self.add_heatsink_region(region)
 
         if self._drawings:
             self._enabled_layers.AddLayer(eco1_id)
@@ -1556,39 +1625,106 @@ class IPC2581Board:
             return pcb.EDA_RECT(x0, y0, max(1_000_000, max(x1s) - x0), max(1_000_000, max(y1s) - y0))
         return pcb.EDA_RECT(0, 0, 50_000_000, 50_000_000)
 
+    def add_heatsink_polygon(self, points_mm: Sequence[Sequence[float]]) -> None:
+        """Add a heatsink / thermal-pad polygon on ``User.Eco1``.
+
+        Parameters
+        ----------
+        points_mm : sequence of (float, float)
+            Polygon vertices ``[(x0, y0), (x1, y1), ...]`` in KiCad Y-down
+            board millimeters. Must have at least 3 distinct vertices and
+            non-zero area.
+        """
+        pts = _normalize_heatsink_polygon_points_mm(points_mm)
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        x_min, x_max = min(xs), max(xs)
+        y_min, y_max = min(ys), max(ys)
+
+        pcb = _active_pcbnew()
+        bbox = pcb.EDA_RECT(
+            _mm_to_iu(x_min),
+            _mm_to_iu(y_min),
+            max(1, _mm_to_iu(x_max - x_min)),
+            max(1, _mm_to_iu(y_max - y_min)),
+        )
+        self._drawings.append(
+            PCB_SHAPE(
+                layer_id=self._eco1_id,
+                bbox=bbox,
+                shape_name="POLYGON",
+                heatsink_polygon_mm=pts,
+            )
+        )
+        self._enabled_layers.AddLayer(self._eco1_id)
+
     def add_heatsink_region(
         self,
-        x_mm: float,
-        y_mm: float,
-        width_mm: float,
-        height_mm: float,
+        x_mm: Union[float, Dict[str, Any], Sequence[Any]],
+        y_mm: Optional[float] = None,
+        width_mm: Optional[float] = None,
+        height_mm: Optional[float] = None,
     ) -> None:
-        """Add a heatsink / thermal-pad rectangle on ``User.Eco1``.
+        """Add a heatsink / thermal-pad rectangle or polygon on ``User.Eco1``.
 
         Coordinates are in KiCad Y-down board millimeters (matching
         ``inspect_board`` and ThermalSim grid coordinates).
 
-        Parameters
-        ----------
-        x_mm : float
-            Left edge X coordinate in millimeters.
-        y_mm : float
-            Top edge Y coordinate in millimeters (KiCad Y-down).
-        width_mm : float
-            Rectangle width in millimeters.
-        height_mm : float
-            Rectangle height in millimeters.
+        Supports either:
+        - ``add_heatsink_region(x_mm, y_mm, width_mm, height_mm)``
+        - ``add_heatsink_region(region_dict_or_tuple_or_points)``
         """
-        if width_mm <= 0.0 or height_mm <= 0.0:
+        if y_mm is None and width_mm is None and height_mm is None:
+            region = x_mm
+            if isinstance(region, dict):
+                kind_norm = str(region.get("kind") or "").strip().lower()
+                is_poly = kind_norm in ("polygon", "poly") or (
+                    not kind_norm and ("points_mm" in region or "points" in region)
+                )
+                if is_poly:
+                    raw_pts = region.get("points_mm") if "points_mm" in region else region.get("points")
+                    if raw_pts is None:
+                        raise ValueError("Heatsink polygon dict missing 'points_mm'.")
+                    self.add_heatsink_polygon(raw_pts)
+                    return
+                rx = float(region["x_mm"])
+                ry = float(region["y_mm"])
+                rw = float(region["width_mm"])
+                rh = float(region["height_mm"])
+            elif isinstance(region, (tuple, list)):
+                if len(region) > 0 and isinstance(region[0], (tuple, list)):
+                    self.add_heatsink_polygon(region)
+                    return
+                if len(region) == 4:
+                    rx, ry, rw, rh = (float(v) for v in region)
+                else:
+                    raise ValueError(
+                        "Heatsink region sequence must be (x_mm, y_mm, width_mm, height_mm) or a polygon point list."
+                    )
+            else:
+                raise ValueError("Unsupported heatsink region specification.")
+        else:
+            if y_mm is None or width_mm is None or height_mm is None:
+                raise ValueError(
+                    "add_heatsink_region requires either (region) or all 4 (x_mm, y_mm, width_mm, height_mm) arguments."
+                )
+            rx = float(x_mm)  # type: ignore[arg-type]
+            ry = float(y_mm)
+            rw = float(width_mm)
+            rh = float(height_mm)
+
+        if not all(math.isfinite(v) for v in (rx, ry, rw, rh)):
+            raise ValueError("Heatsink region coordinates must be finite numbers.")
+        if rw <= 0.0 or rh <= 0.0:
             raise ValueError(
-                f"Heatsink region width and height must be > 0 (got {width_mm}x{height_mm})."
+                f"Heatsink region width and height must be > 0 (got {rw}x{rh})."
             )
         pcb = _active_pcbnew()
         bbox = pcb.EDA_RECT(
-            _mm_to_iu(x_mm),
-            _mm_to_iu(y_mm),
-            max(1, _mm_to_iu(width_mm)),
-            max(1, _mm_to_iu(height_mm)),
+            _mm_to_iu(rx),
+            _mm_to_iu(ry),
+            max(1, _mm_to_iu(rw)),
+            max(1, _mm_to_iu(rh)),
         )
         self._drawings.append(PCB_SHAPE(layer_id=self._eco1_id, bbox=bbox, shape_name="RECT"))
         self._enabled_layers.AddLayer(self._eco1_id)
@@ -1669,7 +1805,9 @@ class IPC2581Board:
 
 def adapt_document_to_board(
     document: IPC2581Document,
-    heatsink_regions: Optional[Sequence[Union[Dict[str, Any], Tuple[float, float, float, float]]]] = None,
+    heatsink_regions: Optional[
+        Sequence[Union[Dict[str, Any], Tuple[float, float, float, float], Sequence[Sequence[float]]]]
+    ] = None,
     stackup_override: Optional[Dict[str, Any]] = None,
 ) -> IPC2581Board:
     """Convert an ``IPC2581Document`` into a duck-typed KiCad ``BOARD``.
@@ -1680,7 +1818,8 @@ def adapt_document_to_board(
         Parsed IPC-2581 document.
     heatsink_regions : sequence, optional
         Programmatic heatsink rectangles ``(x_mm, y_mm, width_mm, height_mm)``
-        or dicts in KiCad Y-down board coordinates.
+        or dicts (rectangles or ``{"kind": "polygon", "points_mm": ...}``)
+        in KiCad Y-down board coordinates.
     stackup_override : dict, optional
         Optional stackup thickness overrides.
 

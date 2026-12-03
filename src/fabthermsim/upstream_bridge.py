@@ -10,13 +10,17 @@ modules without modifying anything inside ``upstream/KiCad_Thermal_Sim``.
 
 from __future__ import annotations
 
+import functools
 import importlib
+import inspect
 import os
 from pathlib import Path
 import subprocess
 import sys
 from types import ModuleType
-from typing import Any, Dict, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+import numpy as np
 
 from . import pcbnew_shim
 from .board_adapter import IPC2581Board, adapt_document_to_board
@@ -56,6 +60,7 @@ _UPSTREAM_DIR = _UPSTREAM_PARENT / _UPSTREAM_PKG
 
 _INITIALIZED = False
 _STACKUP_PATCHED = False
+_GEOMETRY_PATCHED = False
 _LOADER_REGISTERED = False
 
 
@@ -135,6 +140,221 @@ def _patch_stackup_parser_in_memory() -> None:
             setattr(loaded, "parse_stackup_from_board_file", _bridge_parse_stackup)
 
 
+def _extract_eco1_drawing_polygons_mm(
+    drawing: Any,
+) -> List[Tuple[np.ndarray, List[np.ndarray]]]:
+    """Extract polygon outlines (and optional holes) in Y-down mm from an Eco1 drawing."""
+    poly_pts = getattr(drawing, "heatsink_polygon_mm", None)
+    if poly_pts is not None and len(poly_pts) >= 3:
+        arr = np.asarray(poly_pts, dtype=np.float64)
+        if arr.ndim == 2 and arr.shape[0] >= 3 and arr.shape[1] >= 2:
+            return [(arr[:, :2], [])]
+
+    get_poly = getattr(drawing, "GetPolyShape", None)
+    if callable(get_poly):
+        try:
+            poly_set = get_poly()
+            outline_count = int(poly_set.OutlineCount()) if poly_set is not None else 0
+        except Exception:
+            poly_set = None
+            outline_count = 0
+        if outline_count > 0:
+            extracted: List[Tuple[np.ndarray, List[np.ndarray]]] = []
+            for o_idx in range(outline_count):
+                try:
+                    chain = poly_set.Outline(o_idx)
+                    p_count = int(chain.PointCount())
+                    if p_count < 3:
+                        continue
+                    outer = np.asarray(
+                        [
+                            (float(chain.CPoint(i).x) * 1e-6, float(chain.CPoint(i).y) * 1e-6)
+                            for i in range(p_count)
+                        ],
+                        dtype=np.float64,
+                    )
+                    holes: List[np.ndarray] = []
+                    try:
+                        hole_count = int(poly_set.HoleCount(o_idx))
+                    except Exception:
+                        hole_count = 0
+                    for h_idx in range(hole_count):
+                        h_chain = poly_set.Hole(o_idx, h_idx)
+                        h_count = int(h_chain.PointCount())
+                        if h_count >= 3:
+                            holes.append(
+                                np.asarray(
+                                    [
+                                        (
+                                            float(h_chain.CPoint(i).x) * 1e-6,
+                                            float(h_chain.CPoint(i).y) * 1e-6,
+                                        )
+                                        for i in range(h_count)
+                                    ],
+                                    dtype=np.float64,
+                                )
+                            )
+                    extracted.append((outer, holes))
+                except Exception:
+                    continue
+            if extracted:
+                return extracted
+    return []
+
+
+def _resolve_board_eco1_id(board: Any, geom_mod: ModuleType) -> int:
+    """Resolve the active ``Eco1_User`` layer ID for ``board``."""
+    pcb = getattr(geom_mod, "pcbnew", None) or sys.modules.get("pcbnew") or pcbnew_shim
+    default_id = int(getattr(pcb, "Eco1_User", pcbnew_shim.Eco1_User))
+    return int(getattr(board, "_eco1_id", default_id))
+
+
+def _board_has_polygon_heatsinks(board: Any, eco1_id: int) -> bool:
+    """Return True if ``board`` has any polygon drawings on ``User.Eco1``."""
+    if board is None or not hasattr(board, "GetDrawings"):
+        return False
+    try:
+        drawings = list(board.GetDrawings())
+    except Exception:
+        return False
+    for drawing in drawings:
+        try:
+            if int(drawing.GetLayer()) != eco1_id:
+                continue
+            if _extract_eco1_drawing_polygons_mm(drawing):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _rebuild_polygon_heatsink_mask(
+    geom_mod: ModuleType,
+    state: Any,
+    board: Any,
+    eco1_id: int,
+) -> None:
+    """Rebuild ``state.heatsink_mask`` with exact scanline rasterization for Eco1 polygons."""
+    if state.rows <= 0 or state.cols <= 0 or state.res <= 0.0:
+        return
+
+    state.heatsink_mask[...] = False
+
+    # 1. Preserve Eco1 zone handling identically to upstream geometry_mapper
+    try:
+        zones = list(board.Zones() if hasattr(board, "Zones") else board.GetZones())
+    except Exception:
+        zones = []
+    for zone in zones:
+        try:
+            if hasattr(zone, "GetLayerSet") and zone.GetLayerSet().Contains(eco1_id):
+                geom_mod._state_fill_heatsink(state, zone.GetBoundingBox())
+        except Exception:
+            continue
+
+    # 2. Rasterize Eco1 drawings (exact scanline fill for polygons, bbox fill for rects)
+    try:
+        drawings = list(board.GetDrawings() if hasattr(board, "GetDrawings") else [])
+    except Exception:
+        drawings = []
+
+    x_centers_mm = state.x_min + (np.arange(state.cols, dtype=np.float64) + 0.5) * state.res
+    y_centers_mm = state.y_min + (np.arange(state.rows, dtype=np.float64) + 0.5) * state.res
+    x_first = float(x_centers_mm[0])
+    x_last = float(x_centers_mm[-1])
+    y_first = float(y_centers_mm[0])
+    y_last = float(y_centers_mm[-1])
+
+    for drawing in drawings:
+        try:
+            if int(drawing.GetLayer()) != eco1_id:
+                continue
+        except Exception:
+            continue
+
+        polys = _extract_eco1_drawing_polygons_mm(drawing)
+        if not polys:
+            try:
+                geom_mod._state_fill_heatsink(state, drawing.GetBoundingBox())
+            except Exception:
+                continue
+            continue
+
+        for outer_mm, holes_mm in polys:
+            ox_min = float(np.min(outer_mm[:, 0]))
+            ox_max = float(np.max(outer_mm[:, 0]))
+            oy_min = float(np.min(outer_mm[:, 1]))
+            oy_max = float(np.max(outer_mm[:, 1]))
+            if ox_max < x_first or ox_min > x_last or oy_max < y_first or oy_min > y_last:
+                continue
+
+            rs_o = int(np.searchsorted(y_centers_mm, oy_min, side="left"))
+            re_o = int(np.searchsorted(y_centers_mm, oy_max, side="right"))
+            cs_o = int(np.searchsorted(x_centers_mm, ox_min, side="left"))
+            ce_o = int(np.searchsorted(x_centers_mm, ox_max, side="right"))
+            if rs_o >= re_o or cs_o >= ce_o:
+                continue
+            if state.area_mask is not None and not np.any(state.area_mask[rs_o:re_o, cs_o:ce_o]):
+                continue
+
+            x_local = x_centers_mm[cs_o:ce_o]
+            y_local = y_centers_mm[rs_o:re_o]
+            inside = np.zeros((re_o - rs_o, ce_o - cs_o), dtype=bool)
+            geom_mod._scanline_fill_polygon(inside, x_local, y_local, outer_mm, True)
+            for hole_mm in holes_mm:
+                if len(hole_mm) >= 3:
+                    geom_mod._scanline_fill_polygon(inside, x_local, y_local, hole_mm, False)
+            if state.area_mask is not None:
+                inside &= state.area_mask[rs_o:re_o, cs_o:ce_o]
+            state.heatsink_mask[rs_o:re_o, cs_o:ce_o] |= inside
+
+
+def _patch_geometry_mapper_in_memory() -> None:
+    """Wrap ``geometry_mapper.build_geometry_state`` for exact polygon heatsink masks."""
+    global _GEOMETRY_PATCHED
+    geom_mod = importlib.import_module(f"{_UPSTREAM_PKG}.geometry_mapper")
+    if getattr(geom_mod, "_fabthermsim_heatsink_patched", False):
+        wrapper_fn = geom_mod.build_geometry_state
+        orig_build = getattr(geom_mod, "_fabthermsim_orig_build_geometry_state", None)
+    else:
+        orig_build = geom_mod.build_geometry_state
+        orig_sig = inspect.signature(orig_build)
+
+        @functools.wraps(orig_build)
+        def _bridge_build_geometry_state(*args: Any, **kwargs: Any) -> Any:
+            state = orig_build(*args, **kwargs)
+            try:
+                bound = orig_sig.bind_partial(*args, **kwargs)
+                board = bound.arguments.get("board")
+                settings = bound.arguments.get("settings") or {}
+            except Exception:
+                board = kwargs.get("board", args[0] if len(args) > 0 else None)
+                settings = kwargs.get("settings", args[7] if len(args) > 7 else {}) or {}
+
+            if isinstance(settings, dict) and settings.get("use_heatsink"):
+                eco1_id = _resolve_board_eco1_id(board, geom_mod)
+                if _board_has_polygon_heatsinks(board, eco1_id):
+                    _rebuild_polygon_heatsink_mask(geom_mod, state, board, eco1_id)
+            return state
+
+        _bridge_build_geometry_state._fabthermsim_heatsink_wrapper = True  # type: ignore[attr-defined]
+        geom_mod.build_geometry_state = _bridge_build_geometry_state
+        geom_mod._fabthermsim_orig_build_geometry_state = orig_build  # type: ignore[attr-defined]
+        geom_mod._fabthermsim_heatsink_patched = True  # type: ignore[attr-defined]
+        wrapper_fn = _bridge_build_geometry_state
+
+    _GEOMETRY_PATCHED = True
+
+    # Propagate wrapper to any already-loaded upstream modules that imported it by name
+    for mod_suffix in ("headless_api", "thermal_plugin", "visualization"):
+        full_name = f"{_UPSTREAM_PKG}.{mod_suffix}"
+        loaded = sys.modules.get(full_name)
+        if loaded is not None and hasattr(loaded, "build_geometry_state"):
+            current = getattr(loaded, "build_geometry_state")
+            if current is orig_build or not getattr(current, "_fabthermsim_heatsink_wrapper", False):
+                setattr(loaded, "build_geometry_state", wrapper_fn)
+
+
 def init_upstream(headless: bool = True, force_shim: bool = False) -> ModuleType:
     """Initialize ``pcbnew`` compatibility and import the upstream package.
 
@@ -173,6 +393,7 @@ def init_upstream(headless: bool = True, force_shim: bool = False) -> ModuleType
 
     pkg = importlib.import_module(_UPSTREAM_PKG)
     _patch_stackup_parser_in_memory()
+    _patch_geometry_mapper_in_memory()
     _INITIALIZED = True
     return pkg
 
@@ -195,6 +416,7 @@ def get_upstream_module(submodule_name: str, *, headless: bool = True) -> Module
     init_upstream(headless=headless)
     mod = importlib.import_module(f"{_UPSTREAM_PKG}.{submodule_name}")
     _patch_stackup_parser_in_memory()
+    _patch_geometry_mapper_in_memory()
     return mod
 
 
@@ -255,7 +477,9 @@ def get_stackup_parser() -> ModuleType:
 
 def load_board(
     board_or_path: Union[str, Path, IPC2581Document, IPC2581Board],
-    heatsink_regions: Optional[Sequence[Union[Dict[str, Any], Tuple[float, float, float, float]]]] = None,
+    heatsink_regions: Optional[
+        Sequence[Union[Dict[str, Any], Tuple[float, float, float, float], Sequence[Sequence[float]]]]
+    ] = None,
     stackup_override: Optional[Dict[str, Any]] = None,
     force_shim: bool = False,
 ) -> Any:
@@ -266,8 +490,10 @@ def load_board(
     board_or_path : str or pathlib.Path or IPC2581Document or IPC2581Board
         Board file path, parsed ``IPC2581Document``, or existing ``IPC2581Board``.
     heatsink_regions : sequence, optional
-        Programmatic heatsink rectangles ``{"x_mm", "y_mm", "width_mm", "height_mm"}``
-        or ``(x_mm, y_mm, width_mm, height_mm)`` in KiCad Y-down board coordinates.
+        Programmatic heatsink rectangles ``{"x_mm", "y_mm", "width_mm", "height_mm"}``,
+        ``(x_mm, y_mm, width_mm, height_mm)``, or polygons
+        ``{"kind": "polygon", "points_mm": [[x0, y0], ...]}`` in KiCad Y-down
+        board coordinates.
     stackup_override : dict, optional
         Optional overrides for ``board_thickness_mm``, ``copper_thickness_mm``,
         or ``dielectric_gaps_mm``.
@@ -284,18 +510,7 @@ def load_board(
     if isinstance(board_or_path, IPC2581Board):
         if heatsink_regions:
             for region in heatsink_regions:
-                if isinstance(region, dict):
-                    board_or_path.add_heatsink_region(
-                        float(region["x_mm"]),
-                        float(region["y_mm"]),
-                        float(region["width_mm"]),
-                        float(region["height_mm"]),
-                    )
-                else:
-                    x_mm, y_mm, w_mm, h_mm = region
-                    board_or_path.add_heatsink_region(
-                        float(x_mm), float(y_mm), float(w_mm), float(h_mm)
-                    )
+                board_or_path.add_heatsink_region(region)
         return board_or_path
 
     if isinstance(board_or_path, IPC2581Document):

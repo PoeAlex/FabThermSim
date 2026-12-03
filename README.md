@@ -10,9 +10,9 @@
   - DC current-flow Joule heating solver (pad-to-pad flows, equipotential sharing, MG-PCG, 2-pass electro-thermal coupling, via barrel current density & peak-gap diagnostics)
   - Native C++/OpenMP v4 acceleration with automatic NumPy/SciPy fallback
   - Automatic stackup extraction from IPC-2581 (with optional manual override)
-  - Heatsink / thermal-pad boundary support (from IPC-2581 layers or explicit CLI/GUI rectangle regions)
+  - Heatsink / thermal-pad boundary support (from IPC-2581 layers or explicit CLI/GUI rectangle & polygon regions)
   - Interactive HTML report, thermal & current-density plots, `summary.json`, parameter sweeps, and run comparisons
-- **CLI & Standalone Desktop GUI**: Headless JSON CLI (`fabthermsim`) and optional wxPython desktop GUI (`fabthermsim-gui`) featuring an embedded **Interactive 2D PCB Viewer** for visual pad selection, net highlighting, and mouse-drag heatsink region drawing.
+- **CLI & Standalone Desktop GUI**: Headless JSON CLI (`fabthermsim`) and optional wxPython desktop GUI (`fabthermsim-gui`) featuring an embedded **Interactive 2D PCB Viewer** for visual pad selection, net highlighting, and mouse-drag/connected-point heatsink region drawing.
 
 ## Installation
 
@@ -55,6 +55,10 @@ fabthermsim run board.xml --steady-state --pad U1.37=2.5W --out ./results
 fabthermsim run board.xml --steady-state --pad U1.37=2.5W \
   --use-heatsink --heatsink-rect 10,10,20,20 --out ./results
 
+# Run with an explicit connected-point polygon heatsink (x1,y1;x2,y2;... in KiCad Y-down mm)
+fabthermsim run board.xml --steady-state --pad U1.37=2.5W \
+  --use-heatsink --heatsink-poly "10,10;30,10;30,20;20,20;20,30;10,30" --out ./results
+
 # Run a DC current-flow Joule heating simulation
 fabthermsim run board.xml --steady-state --current-flow "J1.1->U1.1,U1.2:12A" --out ./results
 
@@ -71,7 +75,9 @@ Launching `fabthermsim-gui` opens a split workspace with the board/stackup summa
 - **Visual Pad Selection (Power & Current Paths)**:
   - Click or drag a selection box on the main 2D board (hold `Shift` or `Ctrl` to add/toggle pads) to pre-select heat-source pads before clicking **Configure & Run Simulation...**.
   - Inside the simulation settings dialog, every **Add Selected** (Heat Sources & Current Heating) and **Pick...** (`From` / `To` current-flow terminals) opens the split **Visual Pad Picker** pairing the 2D PCB canvas with a bidirectionally synchronized pad table and net filter.
-- **Interactive Heatsink Drawing**: Switch to **Draw Heatsink** mode on the toolbar and drag a rectangle directly over the PCB layout to add `User.Eco1` thermal-pad heatsink regions (synchronized with **Define Heatsink Region(s)...**).
+- **Interactive Heatsink Drawing**:
+  - **Heatsink Rect**: Switch to **Heatsink Rect** on the toolbar and drag a rectangle directly over the PCB layout to add `User.Eco1` rectangular thermal-pad heatsink regions.
+  - **Heatsink Poly (connected points)**: Switch to **Heatsink Poly** on the toolbar and click connected vertices on the PCB layout to draw an arbitrary polygon heatsink (click the highlighted start vertex, double-click, or press `Enter` to close; press `Backspace`/`Delete` or right-click to undo the last vertex; press `Esc` to cancel; right-drag still pans). Synchronized with **Define Heatsink Region(s)...** (which also accepts `x1,y1; x2,y2; x3,y3; ...` polygon coordinates).
 
 ## Architecture (Strategy C)
 

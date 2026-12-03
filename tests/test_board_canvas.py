@@ -496,6 +496,11 @@ class _MockWx:
     FONTFAMILY_SWISS = 74
     FONTSTYLE_NORMAL = 90
     WXK_ESCAPE = 27
+    WXK_RETURN = 13
+    WXK_NUMPAD_ENTER = 370
+    WXK_BACK = 8
+    WXK_DELETE = 127
+    WXK_NUMPAD_DELETE = 391
     TRANSPARENT_PEN = "TRANSPARENT_PEN"
     TRANSPARENT_BRUSH = "TRANSPARENT_BRUSH"
 
@@ -521,6 +526,7 @@ class _MockWx:
     EVT_MOTION = "EVT_MOTION"
     EVT_LEAVE_WINDOW = "EVT_LEAVE_WINDOW"
     EVT_KEY_DOWN = "EVT_KEY_DOWN"
+    EVT_CHAR_HOOK = "EVT_CHAR_HOOK"
     EVT_MOUSE_CAPTURE_LOST = "EVT_MOUSE_CAPTURE_LOST"
 
     Panel = _MockWindow
@@ -999,3 +1005,184 @@ def test_frustum_culling_lod_batching_and_dense_board_performance():
     hover_ms = (time.perf_counter() - t1) * 1000.0
     assert canvas.base_render_count == prev_base
     assert hover_ms < 10.0
+
+
+def test_viewer_widget_heatsink_poly_draw_close_undo_cancel_and_pan(sample_view_model):
+    """Test interactive connected-points polygon drawing, closing, undo, cancel, and right-drag pan."""
+    vm, _ = sample_view_model
+    ViewerCls = board_canvas.create_board_viewer_widget_class(_MockWx)
+    added_regions = []
+    changed_lists = []
+    viewer = ViewerCls(
+        None,
+        view_model=vm,
+        on_heatsink_added=lambda r: added_regions.append(r),
+        on_heatsink_changed=lambda regs: changed_lists.append(regs),
+    )
+
+    assert viewer.btn_mode_heatsink.label == "Heatsink Rect"
+    assert viewer.btn_mode_heatsink_poly is not None
+    assert viewer.btn_mode_heatsink_poly.label == "Heatsink Poly"
+
+    # Switch to Heatsink Poly mode
+    viewer.set_mode("draw_heatsink_poly")
+    assert viewer.selection_state.mode == "draw_heatsink_poly"
+    assert viewer.btn_mode_heatsink_poly.GetValue() is True
+    assert viewer.btn_mode_heatsink.GetValue() is False
+    assert viewer.btn_mode_select.GetValue() is False
+
+    # 1. Place 4 vertices forming an L-shaped polygon and close by clicking near start
+    l_pts = [
+        (4.0, -26.0),
+        (22.0, -26.0),
+        (22.0, -18.0),
+        (12.0, -18.0),
+        (12.0, -8.0),
+        (4.0, -8.0),
+    ]
+    for wx_mm, wy_mm in l_pts:
+        px, py = viewer.canvas.viewport.world_to_screen(wx_mm, wy_mm)
+        viewer.canvas._on_left_down(_mouse_event(px, py))
+        viewer.canvas._on_left_up(_mouse_event(px, py))
+
+    assert len(viewer.selection_state.heatsink_poly_draft) == 6
+    assert "6 pts" in viewer.lbl_status.GetLabel()
+
+    # Click near first vertex -> closes polygon and emits normalized polygon dict
+    start_px, start_py = viewer.canvas.viewport.world_to_screen(*l_pts[0])
+    viewer.canvas._on_left_down(_mouse_event(start_px + 2.0, start_py - 2.0))
+    viewer.canvas._on_left_up(_mouse_event(start_px + 2.0, start_py - 2.0))
+
+    assert len(added_regions) == 1
+    assert added_regions[0]["kind"] == "polygon"
+    assert len(added_regions[0]["points_mm"]) == 6
+    assert viewer.selection_state.heatsink_poly_draft == []
+    assert len(vm.heatsink_regions) == 2
+    assert viewer.selection_state.selected_heatsink_idx == 1
+
+    # Render with both rect and selected polygon in base + overlay
+    dc = _RecordingDC()
+    viewer.canvas.render_to_dc(dc, 800, 600)
+    assert any(c[0] == "Clear" for c in dc.calls)
+
+    # 2. Place 3 points, test Backspace undo and right-click undo, then close via double-click
+    tri = [(25.0, -25.0), (35.0, -25.0), (35.0, -15.0)]
+    for wx_mm, wy_mm in tri:
+        px, py = viewer.canvas.viewport.world_to_screen(wx_mm, wy_mm)
+        viewer.canvas._on_left_down(_mouse_event(px, py))
+        viewer.canvas._on_left_up(_mouse_event(px, py))
+    assert len(viewer.selection_state.heatsink_poly_draft) == 3
+
+    # Backspace removes 3rd point
+    viewer.canvas._on_key_down(
+        SimpleNamespace(GetKeyCode=lambda: _MockWx.WXK_BACK, Skip=lambda: None)
+    )
+    assert len(viewer.selection_state.heatsink_poly_draft) == 2
+
+    # Right-click (no drag) removes 2nd point
+    viewer.canvas._on_right_down(_mouse_event(200.0, 200.0))
+    viewer.canvas._on_right_up(_mouse_event(201.0, 201.0))
+    assert len(viewer.selection_state.heatsink_poly_draft) == 1
+
+    # Re-add 2nd and 3rd points, then finish via double-click (with trailing LEFT_UP ignored)
+    for wx_mm, wy_mm in tri[1:]:
+        px, py = viewer.canvas.viewport.world_to_screen(wx_mm, wy_mm)
+        viewer.canvas._on_left_down(_mouse_event(px, py))
+        viewer.canvas._on_left_up(_mouse_event(px, py))
+    end_px, end_py = viewer.canvas.viewport.world_to_screen(*tri[-1])
+    viewer.canvas._on_left_dclick(_mouse_event(end_px, end_py))
+    viewer.canvas._on_left_up(_mouse_event(end_px, end_py))
+
+    assert len(added_regions) == 2
+    assert added_regions[1]["kind"] == "polygon"
+    assert len(added_regions[1]["points_mm"]) == 3
+    assert viewer.selection_state.heatsink_poly_draft == []
+
+    # 3. Close via Enter key
+    for wx_mm, wy_mm in [(2.0, -6.0), (8.0, -6.0), (5.0, -2.0)]:
+        px, py = viewer.canvas.viewport.world_to_screen(wx_mm, wy_mm)
+        viewer.canvas._on_left_down(_mouse_event(px, py))
+        viewer.canvas._on_left_up(_mouse_event(px, py))
+    viewer.canvas._on_char_hook(
+        SimpleNamespace(GetKeyCode=lambda: _MockWx.WXK_RETURN, Skip=lambda: None)
+    )
+    assert len(added_regions) == 3
+    assert len(vm.heatsink_regions) == 4
+
+    # 4. Right-drag pan still pans smoothly in draw_heatsink_poly mode and does NOT undo
+    for wx_mm, wy_mm in [(2.0, -25.0), (6.0, -25.0)]:
+        px, py = viewer.canvas.viewport.world_to_screen(wx_mm, wy_mm)
+        viewer.canvas._on_left_down(_mouse_event(px, py))
+        viewer.canvas._on_left_up(_mouse_event(px, py))
+    assert len(viewer.selection_state.heatsink_poly_draft) == 2
+
+    cx_before = viewer.canvas.viewport.center_x_mm
+    viewer.canvas._on_right_down(_mouse_event(200.0, 200.0))
+    viewer.canvas._on_motion(_mouse_event(260.0, 225.0))
+    viewer.canvas._on_right_up(_mouse_event(260.0, 225.0))
+    assert viewer.canvas.viewport.center_x_mm < cx_before
+    assert len(viewer.selection_state.heatsink_poly_draft) == 2
+
+    # 5. Escape cancels active draft without emitting
+    viewer.canvas._on_key_down(
+        SimpleNamespace(GetKeyCode=lambda: _MockWx.WXK_ESCAPE, Skip=lambda: None)
+    )
+    assert viewer.selection_state.heatsink_poly_draft == []
+    assert len(added_regions) == 3
+
+    # 6. Switching mode clears unfinished draft
+    px, py = viewer.canvas.viewport.world_to_screen(10.0, -10.0)
+    viewer.canvas._on_left_down(_mouse_event(px, py))
+    viewer.canvas._on_left_up(_mouse_event(px, py))
+    assert len(viewer.selection_state.heatsink_poly_draft) == 1
+    viewer.set_mode("select_pads")
+    assert viewer.selection_state.heatsink_poly_draft == []
+
+
+def test_base_bitmap_cache_reuse_during_polygon_heatsink_drawing(sample_view_model):
+    """Verify _base_bitmap stays cached (base_render_count == 1) while drawing polygon vertices."""
+    vm, _ = sample_view_model
+
+    class _CachedMockWx(_MockWx):
+        Bitmap = _MockBitmap
+        MemoryDC = _MockMemoryDC
+        NullBitmap = "NULL_BITMAP"
+        Timer = _MockTimer
+        EVT_TIMER = "EVT_TIMER"
+
+    CanvasCls = board_canvas.create_board_canvas_panel_class(_CachedMockWx)
+    canvas = CanvasCls(None, view_model=vm)
+
+    # Initial paint builds base bitmap once
+    canvas.render_to_dc(_RecordingDC(), 800, 600)
+    assert canvas.base_render_count == 1
+    assert canvas.overlay_render_count == 1
+
+    canvas.selection_state.set_mode("draw_heatsink_poly")
+    poly_pts = [(5.0, -25.0), (20.0, -25.0), (20.0, -12.0), (10.0, -12.0)]
+    for wx_mm, wy_mm in poly_pts:
+        px, py = canvas.viewport.world_to_screen(wx_mm, wy_mm)
+        canvas._on_left_down(_mouse_event(px, py))
+        canvas._on_left_up(_mouse_event(px, py))
+        canvas._on_motion(_mouse_event(px + 12.0, py + 8.0))
+        canvas.render_to_dc(_RecordingDC(), 800, 600)
+
+    # Move cursor near start vertex to activate snap ring in overlay
+    start_px, start_py = canvas.viewport.world_to_screen(*poly_pts[0])
+    refresh_before = canvas._refresh_count
+    canvas._on_motion(_mouse_event(start_px + 1.0, start_py + 1.0))
+    assert canvas._refresh_count == refresh_before + 1
+    snap_dc = _RecordingDC()
+    canvas.render_to_dc(snap_dc, 800, 600)
+
+    # Base bitmap was NEVER rebuilt during draft clicks or cursor moves
+    assert canvas.base_render_count == 1
+    assert canvas.overlay_render_count == 6
+
+    # Closing the polygon appends to vm.heatsink_regions and invalidates base cache
+    canvas._on_left_down(_mouse_event(start_px + 1.0, start_py + 1.0))
+    canvas._on_left_up(_mouse_event(start_px + 1.0, start_py + 1.0))
+    canvas.render_to_dc(_RecordingDC(), 800, 600)
+    assert canvas.base_render_count == 2
+    assert len(vm.heatsink_regions) == 2
+    assert vm.heatsink_regions[-1]["kind"] == "polygon"

@@ -5,7 +5,8 @@ pure-Python :mod:`fabthermsim.board_view_model` engine:
 
 - ``BoardCanvasPanel``: double-buffered 2D PCB renderer with cursor-anchored
   zoom, middle/right-drag pan, click and marquee-box pad selection, net
-  highlighting, hover inspection, and rubber-band heatsink rectangle drawing.
+  highlighting, hover inspection, and interactive heatsink rectangle & polygon
+  drawing.
 - ``BoardViewerWidget``: composite panel combining ``BoardCanvasPanel`` with a
   compact toolbar (interaction mode, fit/zoom, layer visibility checkboxes,
   net filter, search box) and live coordinate/hover status bar.
@@ -31,8 +32,18 @@ from .board_view_model import (
     _bboxes_intersect,
     _track_bbox,
     decimate_screen_points,
+    heatsink_region_bbox_mm,
+    heatsink_region_outline_mm,
     project_and_decimate_points,
 )
+
+
+def _is_polygon_region(reg: Dict[str, Any]) -> bool:
+    """Return ``True`` if ``reg`` represents a polygon heatsink region."""
+    kind = str(reg.get("kind") or "").strip().lower()
+    return kind in ("polygon", "poly") or (
+        not kind and ("points_mm" in reg or "points" in reg)
+    )
 
 
 WX_INSTALL_MESSAGE = (
@@ -624,7 +635,7 @@ def create_board_canvas_panel_class(wx: Any) -> type:
             allow_heatsink_draw: bool = True,
             on_selection_changed: Optional[Callable[[List[PadHitItem]], None]] = None,
             on_hover_changed: Optional[Callable[[Optional[PadHitItem], float, float], None]] = None,
-            on_heatsink_added: Optional[Callable[[Dict[str, float]], None]] = None,
+            on_heatsink_added: Optional[Callable[[Dict[str, Any]], None]] = None,
             on_status_text: Optional[Callable[[str], None]] = None,
         ) -> None:
             style = getattr(wx, "WANTS_CHARS", 0) | getattr(wx, "FULL_REPAINT_ON_RESIZE", 0)
@@ -659,6 +670,8 @@ def create_board_canvas_panel_class(wx: Any) -> type:
             self._needs_fit = view_model is not None
             self._panning = False
             self._pan_last_px: Tuple[float, float] = (0.0, 0.0)
+            self._pan_start_px: Tuple[float, float] = (0.0, 0.0)
+            self._pan_button: str = "middle"
             self._pan_force_rebuild = False
             self._zoom_preview_active = False
             self._left_dragging = False
@@ -713,11 +726,12 @@ def create_board_canvas_panel_class(wx: Any) -> type:
                 ("EVT_LEFT_DCLICK", self._on_left_dclick),
                 ("EVT_MIDDLE_DOWN", self._on_pan_down),
                 ("EVT_MIDDLE_UP", self._on_pan_up),
-                ("EVT_RIGHT_DOWN", self._on_pan_down),
-                ("EVT_RIGHT_UP", self._on_pan_up),
+                ("EVT_RIGHT_DOWN", self._on_right_down),
+                ("EVT_RIGHT_UP", self._on_right_up),
                 ("EVT_MOTION", self._on_motion),
                 ("EVT_LEAVE_WINDOW", self._on_leave_window),
                 ("EVT_KEY_DOWN", self._on_key_down),
+                ("EVT_CHAR_HOOK", self._on_char_hook),
                 ("EVT_MOUSE_CAPTURE_LOST", self._on_capture_lost),
             ]
             for evt_name, handler in bindings:
@@ -885,7 +899,10 @@ def create_board_canvas_panel_class(wx: Any) -> type:
             self._panning = True
             self._pan_force_rebuild = False
             self._zoom_preview_active = False
-            self._pan_last_px = _get_event_pos(event)
+            pos = _get_event_pos(event)
+            self._pan_last_px = pos
+            self._pan_start_px = pos
+            self._pan_button = "right" if getattr(event, "RightDown", lambda: False)() else "middle"
             if hasattr(self, "CaptureMouse"):
                 try:
                     if not (hasattr(self, "HasCapture") and self.HasCapture()):
@@ -893,17 +910,41 @@ def create_board_canvas_panel_class(wx: Any) -> type:
                 except Exception:
                     pass
 
-        def _on_pan_up(self, event: Any) -> None:
-            _ = event
+        def _on_right_down(self, event: Any) -> None:
+            self._on_pan_down(event)
+            self._pan_button = "right"
+
+        def _finish_pan(self, event: Any, *, is_right: bool) -> None:
             if self._pan_timer is not None:
                 try:
                     self._pan_timer.Stop()
                 except Exception:
                     pass
+            px, py = _get_event_pos(event)
+            drag_px = math.hypot(px - self._pan_start_px[0], py - self._pan_start_px[1])
             self._panning = False
             self._pan_force_rebuild = False
+            self._pan_button = "middle"
             self._safe_release_mouse()
+            if (
+                is_right
+                and drag_px <= 4.0
+                and self.selection_state.mode == "draw_heatsink_poly"
+                and self.allow_heatsink_draw
+                and self.selection_state.heatsink_poly_draft
+            ):
+                self._undo_heatsink_poly_draft()
+                return
             self._safe_refresh()
+
+        def _on_pan_up(self, event: Any) -> None:
+            is_right = (self._pan_button == "right") or bool(
+                getattr(event, "RightUp", lambda: False)()
+            )
+            self._finish_pan(event, is_right=is_right)
+
+        def _on_right_up(self, event: Any) -> None:
+            self._finish_pan(event, is_right=True)
 
         def _on_pan_timer(self, event: Any) -> None:
             _ = event
@@ -975,6 +1016,18 @@ def create_board_canvas_panel_class(wx: Any) -> type:
                 self._safe_refresh()
                 return
 
+            if self.selection_state.mode == "draw_heatsink_poly" and self.allow_heatsink_draw:
+                if drag_px <= 6.0:
+                    if self.selection_state.is_near_heatsink_poly_start(
+                        x1_mm, y1_mm, viewport=self.viewport, snap_px=10.0
+                    ):
+                        self._finish_heatsink_poly_draft()
+                        return
+                    self.selection_state.add_heatsink_poly_point(x1_mm, y1_mm)
+                    self._update_poly_status(x1_mm, y1_mm)
+                self._safe_refresh()
+                return
+
             # Pad selection mode
             if drag_px >= 5.0:
                 self.selection_state.box_select_pads(
@@ -997,6 +1050,12 @@ def create_board_canvas_panel_class(wx: Any) -> type:
 
         def _on_left_dclick(self, event: Any) -> None:
             if self.view_model is None:
+                return
+            if self.selection_state.mode == "draw_heatsink_poly" and self.allow_heatsink_draw:
+                self._left_dragging = False
+                self._safe_release_mouse()
+                if len(self.selection_state.heatsink_poly_draft) >= 3:
+                    self._finish_heatsink_poly_draft()
                 return
             px, py = _get_event_pos(event)
             wx_mm, wy_mm = self.viewport.screen_to_world(px, py)
@@ -1041,7 +1100,19 @@ def create_board_canvas_panel_class(wx: Any) -> type:
                             f"Drawing heatsink: X={rect['x_mm']:.2f}, Y={rect['y_mm']:.2f}, "
                             f"W={rect['width_mm']:.2f}, H={rect['height_mm']:.2f} mm"
                         )
+                elif self.selection_state.mode == "draw_heatsink_poly" and self.allow_heatsink_draw:
+                    self._update_poly_status(wx_mm, wy_mm)
                 self._safe_refresh()
+                return
+
+            if self.selection_state.mode == "draw_heatsink_poly" and self.allow_heatsink_draw:
+                if self.selection_state.hovered_pad_key is not None:
+                    self.selection_state.hovered_pad_key = None
+                    if self.on_hover_changed is not None:
+                        self.on_hover_changed(None, wx_mm, wy_mm)
+                self._update_poly_status(wx_mm, wy_mm)
+                if self.selection_state.heatsink_poly_draft:
+                    self._safe_refresh()
                 return
 
             prev_hover = self.selection_state.hovered_pad_key
@@ -1070,7 +1141,100 @@ def create_board_canvas_panel_class(wx: Any) -> type:
             self._panning = False
             self._left_dragging = False
 
+        def _finish_heatsink_poly_draft(self) -> Optional[Dict[str, Any]]:
+            """Finalize the active polygon heatsink draft and emit ``on_heatsink_added``."""
+            if self.view_model is None:
+                self.selection_state.clear_heatsink_poly_draft()
+                self._safe_refresh()
+                return None
+            region = self.selection_state.finish_heatsink_poly()
+            if region is None:
+                self._emit_status(
+                    "Polygon heatsink ignored (needs >= 3 non-collinear points with area >= 0.05 mm^2)."
+                )
+                self._safe_refresh()
+                return None
+            region_copy = copy.deepcopy(region)
+            self.view_model.heatsink_regions.append(region_copy)
+            self.view_model.heatsink_version += 1
+            self.selection_state.selected_heatsink_idx = (
+                len(self.view_model.heatsink_regions) - 1
+            )
+            if self.on_heatsink_added is not None:
+                self.on_heatsink_added(copy.deepcopy(region_copy))
+            n_pts = len(region_copy["points_mm"])
+            bx0, by0, bx1, by1 = heatsink_region_bbox_mm(region_copy)
+            self._emit_status(
+                f"Added polygon heatsink ({n_pts} pts, bbox {bx1 - bx0:.2f} x {by1 - by0:.2f} mm)"
+            )
+            self._safe_refresh()
+            return region_copy
+
+        def _undo_heatsink_poly_draft(self) -> Optional[Tuple[float, float]]:
+            """Remove the most recently placed polygon draft vertex and refresh overlay."""
+            removed = self.selection_state.undo_heatsink_poly_point()
+            if removed is not None:
+                self._update_poly_status(*self._last_cursor_mm)
+                self._safe_refresh()
+            return removed
+
+        def _handle_poly_key(self, event: Any) -> bool:
+            """Handle Enter/Backspace/Delete/Escape while in ``draw_heatsink_poly`` mode."""
+            if not (self.selection_state.mode == "draw_heatsink_poly" and self.allow_heatsink_draw):
+                return False
+            key = getattr(event, "GetKeyCode", lambda: 0)()
+            esc_code = getattr(wx, "WXK_ESCAPE", 27)
+            enter_codes = (
+                getattr(wx, "WXK_RETURN", 13),
+                getattr(wx, "WXK_NUMPAD_ENTER", 370),
+            )
+            undo_codes = (
+                getattr(wx, "WXK_BACK", 8),
+                getattr(wx, "WXK_DELETE", 127),
+                getattr(wx, "WXK_NUMPAD_DELETE", 391),
+            )
+            if key == esc_code:
+                self._left_dragging = False
+                self._panning = False
+                self._safe_release_mouse()
+                if self.selection_state.heatsink_poly_draft:
+                    self.selection_state.clear_heatsink_poly_draft()
+                    self._emit_status("Polygon heatsink draft cancelled.")
+                    self._safe_refresh()
+                return True
+            if key in enter_codes:
+                if len(self.selection_state.heatsink_poly_draft) >= 3:
+                    self._finish_heatsink_poly_draft()
+                elif self.selection_state.heatsink_poly_draft:
+                    n_pts = len(self.selection_state.heatsink_poly_draft)
+                    self._emit_status(
+                        f"Heatsink Poly needs at least 3 points to close (currently {n_pts})."
+                    )
+                return True
+            if key in undo_codes:
+                self._undo_heatsink_poly_draft()
+                return True
+            return False
+
+        def _on_char_hook(self, event: Any) -> None:
+            find_focus = getattr(wx.Window, "FindFocus", None) if hasattr(wx, "Window") else None
+            if callable(find_focus):
+                try:
+                    focused = find_focus()
+                    if focused is not None and focused is not self:
+                        if hasattr(event, "Skip"):
+                            event.Skip()
+                        return
+                except Exception:
+                    pass
+            if self._handle_poly_key(event):
+                return
+            if hasattr(event, "Skip"):
+                event.Skip()
+
         def _on_key_down(self, event: Any) -> None:
+            if self._handle_poly_key(event):
+                return
             key = getattr(event, "GetKeyCode", lambda: 0)()
             esc_code = getattr(wx, "WXK_ESCAPE", 27)
             if key == esc_code:
@@ -1088,6 +1252,28 @@ def create_board_canvas_panel_class(wx: Any) -> type:
                 return
             if hasattr(event, "Skip"):
                 event.Skip()
+
+        def _update_poly_status(self, wx_mm: float, wy_mm: float) -> None:
+            """Update status bar text for interactive connected-points polygon drawing."""
+            n_pts = len(self.selection_state.heatsink_poly_draft)
+            if n_pts == 0:
+                self._emit_status(
+                    f"Heatsink Poly — click to place first vertex | X={wx_mm:.2f} mm, Y={wy_mm:.2f} mm"
+                )
+            elif n_pts < 3:
+                self._emit_status(
+                    f"Heatsink Poly ({n_pts} pts) — click to add ({3 - n_pts} more needed), "
+                    f"Backspace/Right-click to undo, Esc to cancel | X={wx_mm:.2f}, Y={wy_mm:.2f} mm"
+                )
+            else:
+                near = self.selection_state.is_near_heatsink_poly_start(
+                    wx_mm, wy_mm, viewport=self.viewport, snap_px=10.0
+                )
+                snap_hint = "CLICK START TO CLOSE | " if near else ""
+                self._emit_status(
+                    f"Heatsink Poly ({n_pts} pts) — {snap_hint}click to add, click start / "
+                    f"double-click / Enter to close, Backspace/Right-click to undo, Esc to cancel"
+                )
 
         def _update_status_for_cursor(
             self,
@@ -1133,18 +1319,24 @@ def create_board_canvas_panel_class(wx: Any) -> type:
             else:
                 vis_layers = frozenset(st.visible_layers)
             if vm is not None:
+                hs_entries = []
+                for r in vm.heatsink_regions:
+                    if _is_polygon_region(r):
+                        hs_entries.append(("poly", heatsink_region_outline_mm(r)))
+                    else:
+                        hs_entries.append(
+                            (
+                                "rect",
+                                float(r.get("x_mm", 0.0)),
+                                float(r.get("y_mm", 0.0)),
+                                float(r.get("width_mm", 0.0)),
+                                float(r.get("height_mm", 0.0)),
+                            )
+                        )
                 hs_sig = (
                     vm.heatsink_version,
                     len(vm.heatsink_regions),
-                    tuple(
-                        (
-                            float(r.get("x_mm", 0.0)),
-                            float(r.get("y_mm", 0.0)),
-                            float(r.get("width_mm", 0.0)),
-                            float(r.get("height_mm", 0.0)),
-                        )
-                        for r in vm.heatsink_regions
-                    ),
+                    tuple(hs_entries),
                 )
                 board_ver = (id(vm), vm.board_version)
             else:
@@ -1360,6 +1552,7 @@ def create_board_canvas_panel_class(wx: Any) -> type:
                 vis_bounds = self.viewport.visible_world_bounds()
                 self._draw_overlay_pads(painter, vm, vis_bounds)
                 self._draw_overlay_heatsink_selection(painter, vm)
+            self._draw_heatsink_poly_draft(painter)
             self._draw_active_drag(painter)
             painter.gc = None
 
@@ -1801,6 +1994,36 @@ def create_board_canvas_panel_class(wx: Any) -> type:
                     )
 
             for idx, reg in enumerate(vm.heatsink_regions):
+                if _is_polygon_region(reg):
+                    outline = heatsink_region_outline_mm(reg)
+                    if len(outline) < 3:
+                        continue
+                    bx0, by0, bx1, by1 = heatsink_region_bbox_mm(reg)
+                    if bx1 < vx0 or bx0 > vx1 or by1 < vy0 or by0 > vy1:
+                        continue
+                    pts_px = project_and_decimate_points(
+                        outline, cx_mm, cy_mm, scale, half_w, half_h,
+                        min_dist_px=1.5, closed=True,
+                    )
+                    painter.draw_polygon_with_holes(
+                        pts_px,
+                        stroke=(52, 211, 153, 245),
+                        fill=(16, 185, 129, 78),
+                        width=1.5,
+                        dashed=True,
+                    )
+                    lx = pts_px[0][0] + 4.0
+                    ly = pts_px[0][1] + 3.0
+                    painter.draw_text(
+                        f"HS #{idx + 1}",
+                        lx,
+                        ly,
+                        colour=(167, 243, 208, 240),
+                        point_size=8,
+                        bold=True,
+                    )
+                    continue
+
                 x_mm = float(reg["x_mm"])
                 y_mm = float(reg["y_mm"])
                 w_mm = float(reg["width_mm"])
@@ -1839,6 +2062,20 @@ def create_board_canvas_panel_class(wx: Any) -> type:
             if idx is None or not (0 <= idx < len(vm.heatsink_regions)):
                 return
             reg = vm.heatsink_regions[idx]
+            if _is_polygon_region(reg):
+                outline = heatsink_region_outline_mm(reg)
+                if len(outline) >= 3:
+                    pts_px = self.viewport.project_poly_decimated(
+                        outline, min_dist_px=1.5, closed=True
+                    )
+                    painter.draw_polygon_with_holes(
+                        pts_px,
+                        stroke=(250, 204, 21, 255),
+                        fill=None,
+                        width=2.2,
+                        dashed=True,
+                    )
+                return
             x_mm = float(reg["x_mm"])
             y_mm = float(reg["y_mm"])
             w_mm = float(reg["width_mm"])
@@ -1852,6 +2089,102 @@ def create_board_canvas_panel_class(wx: Any) -> type:
                 width=2.2,
                 dashed=True,
             )
+
+        def _draw_heatsink_poly_draft(self, painter: _CanvasPainter) -> None:
+            """Draw the in-progress connected-points polygon heatsink in the overlay."""
+            if not (self.selection_state.mode == "draw_heatsink_poly" and self.allow_heatsink_draw):
+                return
+            draft = self.selection_state.heatsink_poly_draft
+            if not draft:
+                return
+
+            pts_px = self._world_poly_to_screen(draft)
+            cur_x_mm, cur_y_mm = self._last_cursor_mm
+            cur_px, cur_py = self.viewport.world_to_screen(cur_x_mm, cur_y_mm)
+            near_start = self.selection_state.is_near_heatsink_poly_start(
+                cur_x_mm, cur_y_mm, viewport=self.viewport, snap_px=10.0
+            )
+
+            # Translucent polygon fill preview once >= 3 vertices are placed
+            if len(pts_px) >= 3:
+                painter.draw_polygon_with_holes(
+                    pts_px,
+                    stroke=None,
+                    fill=(20, 184, 166, 65),
+                )
+
+            # Crisp connected polygon edges
+            if len(pts_px) >= 2:
+                painter.draw_polyline(
+                    pts_px,
+                    stroke=(45, 212, 191, 255),
+                    width=2.0,
+                    dashed=False,
+                )
+
+            # Live rubber-band segment from last placed vertex to cursor (or start snap point)
+            last_px, last_py = pts_px[-1]
+            start_px, start_py = pts_px[0]
+            target_px, target_py = (start_px, start_py) if near_start else (cur_px, cur_py)
+            painter.draw_line(
+                last_px,
+                last_py,
+                target_px,
+                target_py,
+                stroke=(153, 246, 228, 240),
+                width=1.6,
+                dashed=True,
+            )
+            if len(pts_px) >= 3 and not near_start:
+                painter.draw_line(
+                    cur_px,
+                    cur_py,
+                    start_px,
+                    start_py,
+                    stroke=(45, 212, 191, 140),
+                    width=1.2,
+                    dashed=True,
+                )
+
+            # Vertex dots
+            for idx, (vx_px, vy_px) in enumerate(pts_px):
+                rad = 5.0 if idx == 0 else 4.0
+                painter.draw_circle(
+                    vx_px,
+                    vy_px,
+                    rad,
+                    stroke=(15, 23, 42, 255),
+                    fill=(45, 212, 191, 255),
+                    width=1.2,
+                )
+
+            # Start-vertex close indicator / glowing snap ring
+            if near_start:
+                painter.draw_circle(
+                    start_px,
+                    start_py,
+                    10.0,
+                    stroke=(250, 204, 21, 255),
+                    fill=(250, 204, 21, 65),
+                    width=2.2,
+                )
+                painter.draw_circle(
+                    start_px,
+                    start_py,
+                    4.5,
+                    stroke=(255, 255, 255, 255),
+                    fill=(250, 204, 21, 255),
+                    width=1.4,
+                )
+            elif len(pts_px) >= 3:
+                painter.draw_circle(
+                    start_px,
+                    start_py,
+                    7.5,
+                    stroke=(153, 246, 228, 190),
+                    fill=None,
+                    width=1.3,
+                )
 
         def _draw_active_drag(self, painter: _CanvasPainter) -> None:
             """Draw live marquee selection box or heatsink rubber-band rectangle."""
@@ -1916,8 +2249,8 @@ def create_board_viewer_widget_class(wx: Any) -> type:
             allow_heatsink_draw: bool = True,
             show_heatsink_controls: bool = True,
             on_selection_changed: Optional[Callable[[List[PadHitItem]], None]] = None,
-            on_heatsink_added: Optional[Callable[[Dict[str, float]], None]] = None,
-            on_heatsink_changed: Optional[Callable[[List[Dict[str, float]]], None]] = None,
+            on_heatsink_added: Optional[Callable[[Dict[str, Any]], None]] = None,
+            on_heatsink_changed: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
             on_filter_changed: Optional[Callable[[], None]] = None,
         ) -> None:
             super().__init__(parent)
@@ -1937,17 +2270,23 @@ def create_board_viewer_widget_class(wx: Any) -> type:
             if self._allow_heatsink_draw:
                 btn_cls = getattr(wx, "ToggleButton", wx.Button)
                 self.btn_mode_select = btn_cls(self, label="Select Pads")
-                self.btn_mode_heatsink = btn_cls(self, label="Draw Heatsink")
+                self.btn_mode_heatsink = btn_cls(self, label="Heatsink Rect")
+                self.btn_mode_heatsink_poly = btn_cls(self, label="Heatsink Poly")
                 evt_toggle = getattr(wx, "EVT_TOGGLEBUTTON", wx.EVT_BUTTON)
                 self.btn_mode_select.Bind(evt_toggle, lambda e: self.set_mode("select_pads"))
                 self.btn_mode_heatsink.Bind(evt_toggle, lambda e: self.set_mode("draw_heatsink"))
+                self.btn_mode_heatsink_poly.Bind(
+                    evt_toggle, lambda e: self.set_mode("draw_heatsink_poly")
+                )
                 if hasattr(self.btn_mode_select, "SetValue"):
                     self.btn_mode_select.SetValue(True)
                 row1.Add(self.btn_mode_select, 0, wx.RIGHT, 4)
-                row1.Add(self.btn_mode_heatsink, 0, wx.RIGHT, 8)
+                row1.Add(self.btn_mode_heatsink, 0, wx.RIGHT, 4)
+                row1.Add(self.btn_mode_heatsink_poly, 0, wx.RIGHT, 8)
             else:
                 self.btn_mode_select = None
                 self.btn_mode_heatsink = None
+                self.btn_mode_heatsink_poly = None
 
             self.btn_fit = wx.Button(self, label="Fit View")
             self.btn_fit.Bind(wx.EVT_BUTTON, lambda e: self.fit_board())
@@ -2098,18 +2437,30 @@ def create_board_viewer_widget_class(wx: Any) -> type:
             self.canvas._safe_refresh()
 
         def set_mode(self, mode: str) -> None:
-            """Switch between ``'select_pads'`` and ``'draw_heatsink'`` modes."""
-            if mode == "draw_heatsink" and not self._allow_heatsink_draw:
+            """Switch between ``'select_pads'``, ``'draw_heatsink'``, and ``'draw_heatsink_poly'`` modes."""
+            if mode in ("draw_heatsink", "draw_heatsink_poly") and not self._allow_heatsink_draw:
                 mode = "select_pads"
             self.selection_state.set_mode(mode)
+            self.canvas._left_dragging = False
             if self.btn_mode_select is not None and hasattr(self.btn_mode_select, "SetValue"):
                 self.btn_mode_select.SetValue(mode == "select_pads")
             if self.btn_mode_heatsink is not None and hasattr(self.btn_mode_heatsink, "SetValue"):
                 self.btn_mode_heatsink.SetValue(mode == "draw_heatsink")
+            if (
+                self.btn_mode_heatsink_poly is not None
+                and hasattr(self.btn_mode_heatsink_poly, "SetValue")
+            ):
+                self.btn_mode_heatsink_poly.SetValue(mode == "draw_heatsink_poly")
             if mode == "draw_heatsink":
-                self._set_status_text("Draw Heatsink mode: drag a rectangle on the PCB.")
+                self._set_status_text("Heatsink Rect mode: drag a rectangle on the PCB.")
+            elif mode == "draw_heatsink_poly":
+                self._set_status_text(
+                    "Heatsink Poly mode: click to add vertices, click start / double-click / "
+                    "Enter to close, Backspace/Right-click to undo, Esc to cancel."
+                )
             else:
                 self._set_status_text("Select Pads mode: click or drag-box pads.")
+            self.canvas._safe_refresh()
 
         def set_net_filter(self, net_name: str) -> None:
             """Filter and highlight pads belonging to ``net_name`` (or all nets when empty)."""
@@ -2240,12 +2591,12 @@ def create_board_viewer_widget_class(wx: Any) -> type:
             if self._on_selection_changed_cb is not None:
                 self._on_selection_changed_cb(pads)
 
-        def _handle_canvas_heatsink_added(self, rect: Dict[str, float]) -> None:
+        def _handle_canvas_heatsink_added(self, region: Dict[str, Any]) -> None:
             if self._on_heatsink_added_cb is not None:
-                self._on_heatsink_added_cb(rect)
+                self._on_heatsink_added_cb(region)
             if self._on_heatsink_changed_cb is not None and self.view_model is not None:
                 self._on_heatsink_changed_cb(
-                    [dict(r) for r in self.view_model.heatsink_regions]
+                    [copy.deepcopy(r) for r in self.view_model.heatsink_regions]
                 )
 
         def _on_clear_heatsinks(self, event: Any) -> None:

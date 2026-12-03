@@ -16,19 +16,120 @@ from . import upstream_bridge
 from .ipc2581 import IPC2581Document
 
 
-HeatsinkRegionInput = Union[Dict[str, Any], Tuple[float, float, float, float], List[float]]
+HeatsinkRegionInput = Union[
+    Dict[str, Any],
+    Tuple[float, float, float, float],
+    List[float],
+    Sequence[Sequence[float]],
+]
+
+
+def _collapse_polygon_points(
+    raw_points: Sequence[Any],
+    region_idx: int,
+) -> List[List[float]]:
+    """Validate and normalize polygon vertices ``[[x0, y0], ...]`` in mm."""
+    if isinstance(raw_points, (str, bytes)) or not isinstance(raw_points, Sequence):
+        raise ValueError(
+            f"Heatsink polygon #{region_idx} points_mm must be a sequence of (x, y) pairs."
+        )
+
+    pts: List[Tuple[float, float]] = []
+    for v_idx, pt in enumerate(raw_points):
+        if isinstance(pt, (str, bytes)) or not isinstance(pt, Sequence) or len(pt) != 2:
+            raise ValueError(
+                f"Heatsink polygon #{region_idx} vertex #{v_idx} must be a 2-element (x_mm, y_mm) pair."
+            )
+        try:
+            vx = float(pt[0])
+            vy = float(pt[1])
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Heatsink polygon #{region_idx} vertex #{v_idx} contains non-numeric coordinates."
+            ) from exc
+        if not (math.isfinite(vx) and math.isfinite(vy)):
+            raise ValueError(
+                f"Heatsink polygon #{region_idx} vertex #{v_idx} coordinates must be finite numbers."
+            )
+        if not pts or (abs(vx - pts[-1][0]) > 1e-12 or abs(vy - pts[-1][1]) > 1e-12):
+            pts.append((vx, vy))
+
+    if len(pts) >= 2 and abs(pts[-1][0] - pts[0][0]) <= 1e-12 and abs(pts[-1][1] - pts[0][1]) <= 1e-12:
+        pts.pop()
+
+    if len(pts) < 3:
+        raise ValueError(
+            f"Heatsink polygon #{region_idx} must have at least 3 distinct vertices (got {len(pts)})."
+        )
+
+    area2 = 0.0
+    n = len(pts)
+    for i in range(n):
+        x0, y0 = pts[i]
+        x1, y1 = pts[(i + 1) % n]
+        area2 += x0 * y1 - x1 * y0
+    if 0.5 * abs(area2) <= 1e-12:
+        raise ValueError(
+            f"Heatsink polygon #{region_idx} has zero area (collinear or degenerate vertices)."
+        )
+
+    return [[x, y] for x, y in pts]
+
+
+def _is_point_pair_sequence(item: Any) -> bool:
+    """Return True if ``item`` looks like a sequence of 2D point pairs."""
+    if isinstance(item, (str, bytes)) or not isinstance(item, Sequence):
+        return False
+    if len(item) == 0:
+        return False
+    first = item[0]
+    return isinstance(first, Sequence) and not isinstance(first, (str, bytes))
+
+
+def heatsink_region_bbox_mm(region: HeatsinkRegionInput) -> Tuple[float, float, float, float]:
+    """Compute ``(x_min_mm, y_min_mm, x_max_mm, y_max_mm)`` for a rect or polygon heatsink."""
+    norm = normalize_heatsink_regions([region])[0]
+    if norm.get("kind") == "polygon":
+        pts = norm["points_mm"]
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        return (min(xs), min(ys), max(xs), max(ys))
+    x0 = float(norm["x_mm"])
+    y0 = float(norm["y_mm"])
+    return (x0, y0, x0 + float(norm["width_mm"]), y0 + float(norm["height_mm"]))
+
+
+def heatsink_region_area_mm2(region: HeatsinkRegionInput) -> float:
+    """Compute area in mm^2 for a rectangle or polygon heatsink region."""
+    norm = normalize_heatsink_regions([region])[0]
+    if norm.get("kind") == "polygon":
+        pts = norm["points_mm"]
+        area2 = 0.0
+        n = len(pts)
+        for i in range(n):
+            x0, y0 = pts[i]
+            x1, y1 = pts[(i + 1) % n]
+            area2 += x0 * y1 - x1 * y0
+        return 0.5 * abs(area2)
+    return float(norm["width_mm"]) * float(norm["height_mm"])
 
 
 def normalize_heatsink_regions(
     regions: Optional[Sequence[HeatsinkRegionInput]],
-) -> List[Dict[str, float]]:
-    """Validate and normalize heatsink rectangles into ``{x_mm, y_mm, width_mm, height_mm}`` dicts.
+) -> List[Dict[str, Any]]:
+    """Validate and normalize heatsink rectangles and polygons.
+
+    Rectangles normalize to ``{"x_mm", "y_mm", "width_mm", "height_mm"}``
+    (preserving full backwards compatibility). Polygons normalize to
+    ``{"kind": "polygon", "points_mm": [[x0, y0], [x1, y1], ...]}``.
 
     Parameters
     ----------
-    regions : sequence of dict or 4-tuple/list, optional
-        Heatsink rectangles in KiCad Y-down board millimeters. Dicts must
-        provide ``x_mm``, ``y_mm``, ``width_mm``, and ``height_mm``.
+    regions : sequence of dict, 4-tuple/list, or point-pair sequence, optional
+        Heatsink regions in KiCad Y-down board millimeters. Rectangle dicts must
+        provide ``x_mm``, ``y_mm``, ``width_mm``, and ``height_mm``. Polygon
+        dicts must provide ``kind="polygon"`` (or ``points_mm`` / ``points``)
+        with at least 3 finite vertices and non-zero shoelace area.
 
     Returns
     -------
@@ -38,26 +139,49 @@ def normalize_heatsink_regions(
     Raises
     ------
     ValueError
-        If any region has invalid structure, non-finite values, or non-positive
-        width/height.
+        If any region has invalid structure, non-finite values, non-positive
+        width/height, fewer than 3 vertices, or zero polygon area.
     """
     if not regions:
         return []
 
-    normalized: List[Dict[str, float]] = []
+    normalized: List[Dict[str, Any]] = []
     for idx, item in enumerate(regions):
         if isinstance(item, dict):
+            raw_kind = item.get("kind")
+            kind_norm = str(raw_kind).strip().lower() if raw_kind is not None else ""
+            is_poly = kind_norm in ("polygon", "poly") or (
+                not kind_norm and ("points_mm" in item or "points" in item)
+            )
+            if is_poly:
+                raw_pts = item.get("points_mm") if "points_mm" in item else item.get("points")
+                if raw_pts is None:
+                    raise ValueError(
+                        f"Heatsink polygon #{idx} missing required 'points_mm' (or 'points') list."
+                    )
+                pts_norm = _collapse_polygon_points(raw_pts, idx)
+                normalized.append({"kind": "polygon", "points_mm": pts_norm})
+                continue
+
+            if kind_norm and kind_norm not in ("rect", "rectangle"):
+                raise ValueError(
+                    f"Heatsink region #{idx} has unsupported kind {raw_kind!r}."
+                )
             missing = [k for k in ("x_mm", "y_mm", "width_mm", "height_mm") if k not in item]
             if missing:
                 raise ValueError(
                     f"Heatsink region #{idx} missing required keys: {', '.join(missing)}."
                 )
             raw_vals = (item["x_mm"], item["y_mm"], item["width_mm"], item["height_mm"])
+        elif _is_point_pair_sequence(item):
+            pts_norm = _collapse_polygon_points(item, idx)
+            normalized.append({"kind": "polygon", "points_mm": pts_norm})
+            continue
         elif isinstance(item, (tuple, list)) and len(item) == 4:
             raw_vals = tuple(item)
         else:
             raise ValueError(
-                f"Heatsink region #{idx} must be a dict or 4-element (x_mm, y_mm, width_mm, height_mm) sequence."
+                f"Heatsink region #{idx} must be a rect/polygon dict, 4-element (x_mm, y_mm, width_mm, height_mm) sequence, or sequence of (x, y) points."
             )
 
         try:
@@ -368,6 +492,8 @@ def get_upstream_info() -> Dict[str, Any]:
 
 __all__ = [
     "HeatsinkRegionInput",
+    "heatsink_region_bbox_mm",
+    "heatsink_region_area_mm2",
     "normalize_heatsink_regions",
     "load_board",
     "inspect_board",
