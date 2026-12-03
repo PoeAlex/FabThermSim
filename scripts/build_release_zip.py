@@ -154,7 +154,7 @@ FabThermSim parses IPC-2581 (`.xml`, `.cvg`, `.zip`) board files directly and ru
   - 2.5D multi-layer finite-difference thermal solver (steady-state and transient BDF2 with PWL power profiles)
   - DC current-flow Joule heating solver (pad-to-pad flows, equipotential sharing, 2-pass electro-thermal coupling, via barrel diagnostics)
   - Prebuilt native C++/OpenMP acceleration (with automatic NumPy/SciPy fallback)
-  - Heatsink / thermal-pad boundary support, interactive HTML reports, PNG thermal/current-density plots, parameter sweeps, and run comparisons
+  - Top (`F.Cu`) or Bottom (`B.Cu`) heatsink side selection, rectangle & polygon thermal-pad boundaries, interactive HTML reports, PNG thermal/current-density plots, parameter sweeps, and run comparisons
 - **Desktop GUI & CLI**: Includes both a standalone wxPython desktop application and a JSON-output command-line interface.
 
 ## Requirements
@@ -172,60 +172,67 @@ pip install -r requirements.txt
 pip install wxPython>=4.2
 ```
 
-No `PYTHONPATH` setup or package installation of FabThermSim itself is required—run `fabthermsim.py` directly from this extracted folder.
+No `PYTHONPATH` setup or package installation of FabThermSim itself is required—run `FabThermSim.py` directly from this extracted folder.
 
 ## Quick Start
 
 ### Desktop GUI
 
+- **Direct launch**: Double-click `FabThermSim.py`, right-click -> *Open with Python*, or run `python3 FabThermSim.py` with no arguments to open the desktop GUI.
+- **Open a board directly**: Drag and drop an IPC-2581 `.xml`/`.cvg`/`.zip` file onto `FabThermSim.py`, or run:
+
 ```bash
 # Launch the standalone desktop GUI
-python3 fabthermsim.py gui
+python3 FabThermSim.py
 
 # Launch and load an IPC-2581 board immediately
-python3 fabthermsim.py gui board.xml
+python3 FabThermSim.py board.xml
+
+# Launch with explicit GUI options (e.g., top-side heatsink)
+python3 FabThermSim.py gui board.xml --heatsink-side top
 ```
 
 ### Command-Line Interface (CLI)
 
 ```bash
 # Inspect board dimensions, stackup, components, pads, and nets
-python3 fabthermsim.py inspect board.xml --pretty
+python3 FabThermSim.py inspect board.xml --pretty
 
 # Check bundled engine version and native C++/OpenMP capabilities
-python3 fabthermsim.py sync-info --pretty
+python3 FabThermSim.py sync-info --pretty
 
 # Validate a simulation job without solving
-python3 fabthermsim.py validate board.xml --steady-state --pad U1.37=2.5W --pretty
+python3 FabThermSim.py validate board.xml --steady-state --pad U1.37=2.5W --pretty
 
 # Run a steady-state thermal simulation
-python3 fabthermsim.py run board.xml --steady-state --pad U1.37=2.5W --out ./results --pretty
+python3 FabThermSim.py run board.xml --steady-state --pad U1.37=2.5W --out ./results --pretty
 
-# Run with an explicit heatsink rectangle (x,y,width,height in mm)
-python3 fabthermsim.py run board.xml --steady-state --pad U1.37=2.5W \\
-  --use-heatsink --heatsink-rect 10,10,20,20 --out ./results
+# Run with an explicit heatsink rectangle (x,y,width,height in mm) on bottom or top (F.Cu)
+python3 FabThermSim.py run board.xml --steady-state --pad U1.37=2.5W \\
+  --use-heatsink --heatsink-side top --heatsink-rect 10,10,20,20 --out ./results
 
 # Run with an explicit connected-point polygon heatsink (x1,y1;x2,y2;... in mm)
-python3 fabthermsim.py run board.xml --steady-state --pad U1.37=2.5W \\
+python3 FabThermSim.py run board.xml --steady-state --pad U1.37=2.5W \\
   --use-heatsink --heatsink-poly "10,10;30,10;30,20;20,20;20,30;10,30" --out ./results
 
 # Run a DC current-flow Joule heating simulation
-python3 fabthermsim.py run board.xml --steady-state --current-flow "J1.1->U1.1,U1.2:12A" --out ./results
+python3 FabThermSim.py run board.xml --steady-state --current-flow "J1.1->U1.1,U1.2:12A" --out ./results
 
 # Run a 1D parameter sweep
-python3 fabthermsim.py sweep board.xml --param res --values 0.5,1.0,2.0 \\
+python3 FabThermSim.py sweep board.xml --param res --values 0.5,1.0,2.0 \\
   --steady-state --pad U1.37=2.5W --out ./sweep_results
 
 # Compare two simulation output directories
-python3 fabthermsim.py compare ./results_a ./results_b --pretty
+python3 FabThermSim.py compare ./results_a ./results_b --pretty
 ```
 
-## 2D PCB Viewer & Visual Pad/Heatsink Selection
+## Single-Window 2D PCB Viewer & Workflow
 
-In the desktop GUI, the split workspace displays the board and stackup summary on the left alongside an interactive **2D PCB Viewer** on the right:
+In the desktop GUI, the main window displays the board/stackup summary on the left alongside the single interactive **2D PCB Viewer** on the right:
 
 - **Navigation & Overlays**: Scroll wheel zooms at the cursor; middle-drag or right-drag pans; press `F` or double-click empty space to fit the board. Toggle `F.Cu`, inner layers (`In*`), `B.Cu`, `Vias`, component `Labels`, and `Heatsink` overlays, or filter/zoom by net and reference/pin.
-- **Visual Pad Selection**: Click or drag a selection box on the board (hold `Shift` or `Ctrl` to add/toggle pads) to pre-select heat-source pads before opening **Configure & Run Simulation...**. Inside the simulation settings dialog, **Add Selected** and **Pick...** open a split **Visual Pad Picker** with a synchronized 2D board view and pad table.
+- **Direct Main-Board Pad Selection**: Click or drag a selection box on the main 2D board (hold `Shift` or `Ctrl` to add/toggle pads). Keep **Simulation Settings** open beside the main window and click **Add Selected** in **Heat Sources** or **Current Heating (`From` / `To`)** to add your main-board selection immediately—no second 2D board popup! You can also use **Pick...** in Current Heating for a compact net/pad search list.
+- **Heatsink Side (`Bottom (B.Cu)` / `Top (F.Cu)`)**: Choose which face of the PCB the heatsink / thermal pad attaches to (`Bottom (B.Cu)` or `Top (F.Cu)`) in the main window or inside **Define Heatsink Region(s)...**. The active side is shown on the 2D board legend and applied to previews and simulation runs.
 - **Interactive Heatsink Drawing**:
   - **Heatsink Rect**: Switch to **Heatsink Rect** on the toolbar and drag rectangles directly over the PCB to add `User.Eco1` rectangular thermal-pad heatsink regions.
   - **Heatsink Poly (connected points)**: Switch to **Heatsink Poly** on the toolbar and click connected vertices on the PCB to draw an arbitrary polygon heatsink (click the highlighted start vertex, double-click, or press `Enter` to close; press `Backspace`/`Delete` or right-click to undo the last vertex; press `Esc` to cancel; right-drag still pans). Synchronized with **Define Heatsink Region(s)...** (which also accepts `x1,y1; x2,y2; x3,y3; ...` polygon coordinates).
@@ -242,27 +249,66 @@ def build_release_requirements() -> str:
         "numpy>=1.20\n"
         "scipy>=1.7\n"
         "matplotlib>=3.5\n\n"
-        "# Optional: required only for the desktop GUI (`python3 fabthermsim.py gui`)\n"
+        "# Optional: required only for the desktop GUI (`python3 FabThermSim.py`)\n"
         "# wxPython>=4.2\n"
     )
 
 
 def build_launcher_script() -> str:
-    """Generate the top-level ``fabthermsim.py`` launcher script."""
+    """Generate the top-level ``FabThermSim.py`` launcher script."""
     return (
         "#!/usr/bin/env python3\n"
-        '"""Standalone launcher for FabThermSim (CLI and Desktop GUI)."""\n\n'
+        '"""Standalone launcher for FabThermSim (Direct Desktop GUI and CLI)."""\n\n'
         "from __future__ import annotations\n\n"
-        "from pathlib import Path\n"
-        "import sys\n\n\n"
+        "import os\n"
+        "import sys\n"
+        "from typing import List, Optional\n\n"
+        "_CLI_SUBCOMMANDS = frozenset({\n"
+        '    "inspect",\n'
+        '    "validate",\n'
+        '    "run",\n'
+        '    "sweep",\n'
+        '    "compare",\n'
+        '    "gui",\n'
+        '    "sync-info",\n'
+        "})\n\n\n"
         "def _ensure_root_on_sys_path() -> None:\n"
-        "    root = str(Path(__file__).resolve().parent)\n"
+        "    root = os.path.dirname(os.path.abspath(__file__))\n"
         "    if root not in sys.path:\n"
         "        sys.path.insert(0, root)\n\n\n"
-        "def main() -> int:\n"
+        "def _pause_if_windows_console() -> None:\n"
+        '    """Keep Windows console open on error when launched interactively."""\n'
+        "    try:\n"
+        '        if os.name == "nt" and sys.stdin is not None and sys.stdin.isatty():\n'
+        '            input("Press Enter to exit...")\n'
+        "    except Exception:\n"
+        "        pass\n\n\n"
+        "def _launch_gui_direct(gui_args: List[str]) -> int:\n"
+        "    try:\n"
+        "        from fabthermsim.gui import main as gui_main\n"
+        "    except ImportError as exc:\n"
+        "        sys.stderr.write(\n"
+        '            "wxPython is required for the FabThermSim desktop GUI.\\n"\n'
+        '            "Install it with:\\n"\n'
+        '            "  pip install wxPython\\n"\n'
+        '            f"Details: {exc}\\n"\n'
+        "        )\n"
+        "        sys.stderr.flush()\n"
+        "        _pause_if_windows_console()\n"
+        "        return 1\n"
+        "    rc = int(gui_main(gui_args))\n"
+        "    if rc != 0:\n"
+        "        _pause_if_windows_console()\n"
+        "    return rc\n\n\n"
+        "def main(argv: Optional[List[str]] = None) -> int:\n"
         "    _ensure_root_on_sys_path()\n"
+        "    args = list(sys.argv[1:] if argv is None else argv)\n"
+        "    if not args:\n"
+        "        return _launch_gui_direct([])\n"
+        '    if len(args) == 1 and args[0] not in _CLI_SUBCOMMANDS and not args[0].startswith("-"):\n'
+        "        return _launch_gui_direct([args[0]])\n"
         "    from fabthermsim.cli import main as cli_main\n\n"
-        "    return int(cli_main())\n\n\n"
+        "    return int(cli_main(args))\n\n\n"
         'if __name__ == "__main__":\n'
         "    raise SystemExit(main())\n"
     )
@@ -375,7 +421,7 @@ def build_release_zip(
 
     generated_entries: List[Tuple[str, str, bool]] = [
         ("README.md", build_release_readme(resolved_version), False),
-        ("fabthermsim.py", build_launcher_script(), True),
+        ("FabThermSim.py", build_launcher_script(), True),
         ("requirements.txt", build_release_requirements(), False),
     ]
 

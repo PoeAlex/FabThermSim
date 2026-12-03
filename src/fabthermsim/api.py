@@ -207,11 +207,33 @@ def normalize_heatsink_regions(
     return normalized
 
 
+def normalize_heatsink_side(value: Any = None) -> str:
+    """Validate and normalize heatsink mounting side (``"bottom"`` or ``"top"``).
+
+    Parameters
+    ----------
+    value : str or None, optional
+        Target heatsink side. ``None`` or empty string defaults to ``"bottom"``.
+
+    Returns
+    -------
+    str
+        Canonical ``"bottom"`` or ``"top"``.
+
+    Raises
+    ------
+    ValueError
+        If ``value`` is not ``"bottom"`` or ``"top"``.
+    """
+    return upstream_bridge.normalize_heatsink_side(value)
+
+
 def _prepare_board_and_config(
     board_or_path: Union[str, Path, IPC2581Document, Any],
     job_config: Optional[Dict[str, Any]] = None,
     heatsink_regions: Optional[Sequence[HeatsinkRegionInput]] = None,
     stackup_override: Optional[Dict[str, Any]] = None,
+    heatsink_side: Optional[str] = None,
 ) -> Tuple[Any, Dict[str, Any]]:
     """Load board with optional heatsink/stackup overrides and prepare job config."""
     effective_cfg: Dict[str, Any] = dict(job_config or {})
@@ -231,6 +253,16 @@ def _prepare_board_and_config(
     )
     effective_cfg.pop("stackup_override", None)
 
+    if heatsink_side is not None:
+        eff_side = normalize_heatsink_side(heatsink_side)
+    elif effective_cfg.get("heatsink_side") is not None:
+        eff_side = normalize_heatsink_side(effective_cfg.get("heatsink_side"))
+    elif hasattr(board_or_path, "heatsink_side"):
+        eff_side = normalize_heatsink_side(getattr(board_or_path, "heatsink_side"))
+    else:
+        eff_side = "bottom"
+    effective_cfg["heatsink_side"] = eff_side
+
     if norm_regions and effective_cfg.get("use_heatsink") is None:
         effective_cfg["use_heatsink"] = True
 
@@ -238,6 +270,7 @@ def _prepare_board_and_config(
         board_or_path,
         heatsink_regions=norm_regions or None,
         stackup_override=eff_stackup,
+        heatsink_side=eff_side,
     )
     return board, effective_cfg
 
@@ -247,6 +280,7 @@ def load_board(
     heatsink_regions: Optional[Sequence[HeatsinkRegionInput]] = None,
     stackup_override: Optional[Dict[str, Any]] = None,
     force_shim: bool = False,
+    heatsink_side: Optional[str] = None,
 ) -> Any:
     """Load an IPC-2581 (``.xml``, ``.cvg``, ``.zip``) or KiCad board object.
 
@@ -265,6 +299,10 @@ def load_board(
     force_shim : bool, optional
         Force the pure-Python ``pcbnew`` compatibility shim even when native
         KiCad ``pcbnew`` is present.
+    heatsink_side : str, optional
+        Heatsink mounting side: ``"bottom"`` (default, ``B.Cu``) or ``"top"``
+        (``F.Cu``). When omitted and ``board_or_path`` already carries
+        ``heatsink_side``, that attribute is preserved.
 
     Returns
     -------
@@ -272,11 +310,13 @@ def load_board(
         Loaded board object compatible with all ThermalSim solvers.
     """
     norm_regions = normalize_heatsink_regions(heatsink_regions)
+    eff_side = normalize_heatsink_side(heatsink_side) if heatsink_side is not None else None
     return upstream_bridge.load_board(
         board_or_path,
         heatsink_regions=norm_regions or None,
         stackup_override=stackup_override,
         force_shim=force_shim,
+        heatsink_side=eff_side,
     )
 
 
@@ -285,6 +325,7 @@ def inspect_board(
     *,
     heatsink_regions: Optional[Sequence[HeatsinkRegionInput]] = None,
     stackup_override: Optional[Dict[str, Any]] = None,
+    heatsink_side: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Inspect an IPC-2581 or KiCad board and return a semantic JSON summary.
 
@@ -296,6 +337,8 @@ def inspect_board(
         Optional programmatic heatsink rectangles to include on ``User.Eco1``.
     stackup_override : dict, optional
         Optional stackup thickness overrides.
+    heatsink_side : str, optional
+        Heatsink mounting side (``"bottom"`` or ``"top"``).
 
     Returns
     -------
@@ -307,6 +350,7 @@ def inspect_board(
         board_or_path,
         heatsink_regions=heatsink_regions,
         stackup_override=stackup_override,
+        heatsink_side=heatsink_side,
     )
     hapi = upstream_bridge.get_headless_api()
     return hapi.inspect_board(board)
@@ -318,6 +362,7 @@ def validate_job(
     *,
     heatsink_regions: Optional[Sequence[HeatsinkRegionInput]] = None,
     stackup_override: Optional[Dict[str, Any]] = None,
+    heatsink_side: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Validate a thermal/DC-current job configuration without solving.
 
@@ -331,6 +376,8 @@ def validate_job(
         Optional programmatic heatsink rectangles on ``User.Eco1``.
     stackup_override : dict, optional
         Optional stackup thickness overrides.
+    heatsink_side : str, optional
+        Heatsink mounting side (``"bottom"`` default or ``"top"``).
 
     Returns
     -------
@@ -343,6 +390,7 @@ def validate_job(
         job_config=job_config,
         heatsink_regions=heatsink_regions,
         stackup_override=stackup_override,
+        heatsink_side=heatsink_side,
     )
     hapi = upstream_bridge.get_headless_api()
     return hapi.validate_job(board, effective_cfg)
@@ -358,6 +406,7 @@ def run_simulation(
     *,
     heatsink_regions: Optional[Sequence[HeatsinkRegionInput]] = None,
     stackup_override: Optional[Dict[str, Any]] = None,
+    heatsink_side: Optional[str] = None,
     cached_context: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Run a steady-state or transient PCB thermal / DC Joule simulation.
@@ -380,6 +429,8 @@ def run_simulation(
         Optional programmatic heatsink rectangles on ``User.Eco1``.
     stackup_override : dict, optional
         Optional stackup thickness overrides.
+    heatsink_side : str, optional
+        Heatsink mounting side (``"bottom"`` default or ``"top"``).
     cached_context : dict, optional
         Internal preloaded board/geometry context reused across sweeps.
 
@@ -393,6 +444,7 @@ def run_simulation(
         job_config=job_config,
         heatsink_regions=heatsink_regions,
         stackup_override=stackup_override,
+        heatsink_side=heatsink_side,
     )
     hapi = upstream_bridge.get_headless_api()
     return hapi.run_headless_simulation(
@@ -417,6 +469,7 @@ def run_parameter_sweep(
     *,
     heatsink_regions: Optional[Sequence[HeatsinkRegionInput]] = None,
     stackup_override: Optional[Dict[str, Any]] = None,
+    heatsink_side: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Sweep one simulation parameter across ``values``, reusing geometry state.
 
@@ -440,6 +493,8 @@ def run_parameter_sweep(
         Optional programmatic heatsink rectangles on ``User.Eco1``.
     stackup_override : dict, optional
         Optional stackup thickness overrides.
+    heatsink_side : str, optional
+        Heatsink mounting side (``"bottom"`` default or ``"top"``).
 
     Returns
     -------
@@ -451,6 +506,7 @@ def run_parameter_sweep(
         job_config=base_config,
         heatsink_regions=heatsink_regions,
         stackup_override=stackup_override,
+        heatsink_side=heatsink_side,
     )
     hapi = upstream_bridge.get_headless_api()
     return hapi.run_parameter_sweep(
@@ -492,6 +548,7 @@ def get_upstream_info() -> Dict[str, Any]:
 
 __all__ = [
     "HeatsinkRegionInput",
+    "normalize_heatsink_side",
     "heatsink_region_bbox_mm",
     "heatsink_region_area_mm2",
     "normalize_heatsink_regions",

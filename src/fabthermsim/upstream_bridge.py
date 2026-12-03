@@ -17,13 +17,15 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 from types import ModuleType
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+import weakref
 
 import numpy as np
 
 from . import pcbnew_shim
-from .board_adapter import IPC2581Board, adapt_document_to_board
+from .board_adapter import IPC2581Board, _normalize_heatsink_side, adapt_document_to_board
 from .ipc2581 import IPC2581Document, parse_ipc2581
 
 
@@ -61,7 +63,96 @@ _UPSTREAM_DIR = _UPSTREAM_PARENT / _UPSTREAM_PKG
 _INITIALIZED = False
 _STACKUP_PATCHED = False
 _GEOMETRY_PATCHED = False
+_HEATSINK_SIDE_PATCHED = False
 _LOADER_REGISTERED = False
+
+# Weak-ref registry of Z-flipped thermal operators/matrices:
+# id(op) -> (weakref.ref(op), (layer_count, rows, cols, H_bool_or_None, pad_cap_cell))
+_FLIPPED_OPERATORS: Dict[
+    int, Tuple[weakref.ref, Tuple[int, int, int, Optional[np.ndarray], float]]
+] = {}
+_FLIPPED_OPERATORS_LOCK = threading.Lock()
+_HEATSINK_SIDE_TLS = threading.local()
+
+
+def normalize_heatsink_side(value: Any = None) -> str:
+    """Validate and normalize heatsink mounting side (``'bottom'`` or ``'top'``).
+
+    Parameters
+    ----------
+    value : str or None, optional
+        Desired heatsink side. ``None`` or empty string defaults to ``"bottom"``.
+
+    Returns
+    -------
+    str
+        Canonical ``"bottom"`` or ``"top"``.
+    """
+    return _normalize_heatsink_side(value)
+
+
+def _mark_flipped_operator(
+    op: Any,
+    meta: Tuple[int, int, int, Optional[np.ndarray], float],
+) -> None:
+    """Register ``op`` as Z-flipped (layer index 0 <-> L-1) for thermal solves."""
+    if op is None:
+        return
+    oid = id(op)
+
+    def _cleanup(_ref: Any, _oid: int = oid) -> None:
+        with _FLIPPED_OPERATORS_LOCK:
+            entry = _FLIPPED_OPERATORS.get(_oid)
+            if entry is not None and entry[0] is _ref:
+                _FLIPPED_OPERATORS.pop(_oid, None)
+
+    with _FLIPPED_OPERATORS_LOCK:
+        _FLIPPED_OPERATORS[oid] = (weakref.ref(op, _cleanup), meta)
+
+
+def _get_flipped_operator_meta(
+    op: Any,
+) -> Optional[Tuple[int, int, int, Optional[np.ndarray], float]]:
+    """Return Z-flip metadata for ``op`` if built with ``heatsink_side='top'``."""
+    if op is None:
+        return None
+    with _FLIPPED_OPERATORS_LOCK:
+        entry = _FLIPPED_OPERATORS.get(id(op))
+        if entry is None:
+            return None
+        ref, meta = entry
+        if ref() is not op:
+            return None
+        return meta
+
+
+def _push_active_heatsink_side(side: str) -> None:
+    stack = getattr(_HEATSINK_SIDE_TLS, "side_stack", None)
+    if stack is None:
+        stack = []
+        _HEATSINK_SIDE_TLS.side_stack = stack
+    stack.append(side)
+
+
+def _pop_active_heatsink_side() -> None:
+    stack = getattr(_HEATSINK_SIDE_TLS, "side_stack", None)
+    if stack:
+        stack.pop()
+
+
+def _get_active_heatsink_side() -> str:
+    stack = getattr(_HEATSINK_SIDE_TLS, "side_stack", None)
+    if stack:
+        return str(stack[-1])
+    return "bottom"
+
+
+def _get_solve_depth() -> int:
+    return int(getattr(_HEATSINK_SIDE_TLS, "solve_depth", 0))
+
+
+def _set_solve_depth(depth: int) -> None:
+    _HEATSINK_SIDE_TLS.solve_depth = depth
 
 
 def get_upstream_dir() -> Path:
@@ -355,6 +446,553 @@ def _patch_geometry_mapper_in_memory() -> None:
                 setattr(loaded, "build_geometry_state", wrapper_fn)
 
 
+def _swap_convection_settings(settings: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Return a shallow copy of ``settings`` with ``h_conv`` and ``h_conv_bottom`` swapped."""
+    out = dict(settings or {})
+    raw_top = out.get("h_conv", 10.0)
+    h_top = max(0.0, float(10.0 if raw_top is None else raw_top))
+    raw_bot = out.get("h_conv_bottom")
+    h_bot = h_top if raw_bot is None else max(0.0, float(raw_bot))
+    out["h_conv"] = h_bot
+    out["h_conv_bottom"] = h_top
+    return out
+
+
+def _flip_z_1d(vec: Any, layer_count: int, rows: int, cols: int) -> np.ndarray:
+    """Reverse layer order (Z-axis mirror) of a flattened ``(L, rows, cols)`` vector."""
+    arr = np.asarray(vec, dtype=np.float64)
+    if layer_count <= 1:
+        return np.ascontiguousarray(arr.reshape(-1), dtype=np.float64)
+    return np.ascontiguousarray(
+        arr.reshape((layer_count, rows, cols))[::-1], dtype=np.float64
+    ).reshape(-1)
+
+
+def _flip_z_power(power: Any, layer_count: int, rows: int, cols: int) -> Any:
+    """Reverse layer indices of a dense array or ``SparsePowerVector``."""
+    if power is None or layer_count <= 1:
+        return power
+    if isinstance(power, np.ndarray):
+        return _flip_z_1d(power, layer_count, rows, cols)
+    if hasattr(power, "indices") and hasattr(power, "values") and hasattr(power, "size"):
+        indices = np.asarray(power.indices, dtype=np.int64)
+        rc = rows * cols
+        if rc > 0 and indices.size:
+            layer_idx = indices // rc
+            pos_2d = indices % rc
+            flipped_indices = (layer_count - 1 - layer_idx) * rc + pos_2d
+        else:
+            flipped_indices = indices
+        return type(power)(
+            indices=np.ascontiguousarray(flipped_indices, dtype=np.int64),
+            values=np.array(power.values, dtype=np.float64, copy=True),
+            size=int(power.size),
+        )
+    return _flip_z_1d(np.asarray(power, dtype=np.float64), layer_count, rows, cols)
+
+
+def _flip_z_q_func(
+    q_func: Optional[Callable[[float], np.ndarray]],
+    layer_count: int,
+    rows: int,
+    cols: int,
+) -> Optional[Callable[[float], np.ndarray]]:
+    """Wrap a time-dependent ``Q_func(t)`` (plus ``breakpoints``/``step_average``) in Z-reversed order."""
+    if q_func is None or layer_count <= 1:
+        return q_func
+
+    def _flipped_q_func(t: float) -> np.ndarray:
+        return _flip_z_1d(q_func(t), layer_count, rows, cols)
+
+    if hasattr(q_func, "breakpoints"):
+        _flipped_q_func.breakpoints = getattr(q_func, "breakpoints")  # type: ignore[attr-defined]
+    orig_step_avg = getattr(q_func, "step_average", None)
+    if callable(orig_step_avg):
+        def _flipped_step_average(t0: float, t1: float) -> np.ndarray:
+            return _flip_z_1d(orig_step_avg(t0, t1), layer_count, rows, cols)
+
+        _flipped_q_func.step_average = _flipped_step_average  # type: ignore[attr-defined]
+    return _flipped_q_func
+
+
+def _flip_z_capacity(
+    C: Any,
+    layer_count: int,
+    rows: int,
+    cols: int,
+    H_bool: Optional[np.ndarray],
+    pad_cap_cell: float,
+) -> Any:
+    """Reverse layer order of dense heat capacity ``C``, relocating thermal-pad capacity."""
+    if C is None or layer_count <= 1:
+        return C
+    arr = np.array(C, dtype=np.float64, copy=True).reshape((layer_count, rows, cols))
+    if pad_cap_cell > 0.0 and H_bool is not None:
+        arr[-1, H_bool] -= pad_cap_cell
+        arr[0, H_bool] += pad_cap_cell
+    return np.ascontiguousarray(arr[::-1], dtype=np.float64).reshape(-1)
+
+
+def _flip_z_pad_contributions(
+    pad_contributions: Sequence[Any],
+    layer_count: int,
+    rows: int,
+    cols: int,
+) -> List[Any]:
+    """Return Z-mirrored copies of ``SparsePadContribution`` entries."""
+    if layer_count <= 1:
+        return list(pad_contributions)
+    rc = rows * cols
+    flipped: List[Any] = []
+    for contrib in pad_contributions:
+        indices = np.asarray(contrib.indices, dtype=np.int64)
+        if rc > 0 and indices.size:
+            layer_idx = indices // rc
+            pos_2d = indices % rc
+            flipped_indices = (layer_count - 1 - layer_idx) * rc + pos_2d
+        else:
+            flipped_indices = indices
+        flipped.append(type(contrib)(indices=flipped_indices, weights=contrib.weights))
+    return flipped
+
+
+def _unflip_solver_result(res: Any) -> Any:
+    """Restore ``SolverResult.T`` and ``snapshot_stats`` back to normal Top->Bottom order."""
+    if res is None:
+        return None
+    T_arr = getattr(res, "T", None)
+    if T_arr is not None:
+        t_np = np.asarray(T_arr)
+        if t_np.ndim == 3 and t_np.shape[0] > 1:
+            res.T = np.ascontiguousarray(t_np[::-1])
+    snap_stats = getattr(res, "snapshot_stats", None)
+    if isinstance(snap_stats, list):
+        for entry in snap_stats:
+            if isinstance(entry, dict) and "max_top" in entry and "max_bottom" in entry:
+                entry["max_top"], entry["max_bottom"] = entry["max_bottom"], entry["max_top"]
+    return res
+
+
+def _resolve_heatsink_side_from_args(
+    board_or_path: Any,
+    settings_or_cfg: Any,
+    cached_context: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Resolve effective heatsink side from settings/config or board attribute."""
+    if isinstance(settings_or_cfg, dict) and settings_or_cfg.get("heatsink_side") is not None:
+        return normalize_heatsink_side(settings_or_cfg.get("heatsink_side"))
+    if hasattr(board_or_path, "heatsink_side"):
+        return normalize_heatsink_side(getattr(board_or_path, "heatsink_side"))
+    if isinstance(cached_context, dict) and cached_context.get("board") is not None:
+        return normalize_heatsink_side(getattr(cached_context["board"], "heatsink_side", "bottom"))
+    return "bottom"
+
+
+def _propagate_symbol(
+    mod_names: Sequence[str],
+    attr_name: str,
+    orig_fn: Any,
+    wrapper_fn: Any,
+    *,
+    orig_alias_attr: Optional[str] = None,
+) -> None:
+    """Update imported function aliases across already-loaded upstream submodules."""
+    for mod_suffix in mod_names:
+        loaded = sys.modules.get(f"{_UPSTREAM_PKG}.{mod_suffix}")
+        if loaded is None:
+            continue
+        if hasattr(loaded, attr_name):
+            current = getattr(loaded, attr_name)
+            if current is orig_fn or not getattr(current, "_fabthermsim_side_wrapper", False):
+                setattr(loaded, attr_name, wrapper_fn)
+        if orig_alias_attr and hasattr(loaded, orig_alias_attr):
+            if getattr(loaded, orig_alias_attr) is orig_fn:
+                setattr(loaded, orig_alias_attr, wrapper_fn)
+
+
+def _patch_thermal_solver_in_memory() -> None:
+    """Wrap ``thermal_solver`` builders and solvers for exact Z-flipped top heatsinks."""
+    ts_mod = importlib.import_module(f"{_UPSTREAM_PKG}.thermal_solver")
+    if getattr(ts_mod, "_fabthermsim_side_patched", False):
+        return
+
+    # 1. Operator & stiffness builders
+    def _wrap_builder(orig_fn: Any, is_compact: bool) -> Any:
+        orig_sig = inspect.signature(orig_fn)
+
+        @functools.wraps(orig_fn)
+        def _wrapped_builder(*args: Any, **kwargs: Any) -> Any:
+            bound = orig_sig.bind(*args, **kwargs)
+            bound.apply_defaults()
+            settings = bound.arguments.get("settings")
+            side = normalize_heatsink_side(
+                settings.get("heatsink_side") if isinstance(settings, dict) else None
+            )
+            if side != "top":
+                return orig_fn(*args, **kwargs)
+
+            layer_count = int(bound.arguments["layer_count"])
+            rows = int(bound.arguments["rows"])
+            cols = int(bound.arguments["cols"])
+            copper_mask = np.asarray(bound.arguments["copper_mask"])
+            t_cu = np.asarray(bound.arguments["t_cu"])
+            t_fr4_eff = np.asarray(bound.arguments["t_fr4_eff"])
+            v_map = np.asarray(bound.arguments["V_map"])
+            gap_m = bound.arguments["gap_m"]
+            h_map = bound.arguments["H_map"]
+
+            if layer_count > 1:
+                bound.arguments["copper_mask"] = np.ascontiguousarray(copper_mask[::-1])
+                bound.arguments["t_cu"] = np.ascontiguousarray(t_cu[::-1])
+                bound.arguments["t_fr4_eff"] = np.ascontiguousarray(t_fr4_eff[::-1])
+                if v_map.ndim == 3:
+                    bound.arguments["V_map"] = np.ascontiguousarray(v_map[::-1])
+                if gap_m is not None:
+                    bound.arguments["gap_m"] = list(gap_m)[::-1]
+
+            bound.arguments["settings"] = _swap_convection_settings(settings)
+
+            res = orig_fn(*bound.args, **bound.kwargs)
+            op = res if is_compact else res[0]
+            if is_compact:
+                _mark_flipped_operator(op, (layer_count, rows, cols, None, 0.0))
+            else:
+                dx = float(bound.arguments["dx"])
+                dy = float(bound.arguments["dy"])
+                use_hs = bool(settings.get("use_heatsink", True)) if isinstance(settings, dict) else True
+                pad_cap_areal = (
+                    float(settings.get("pad_cap_areal", 0.0) or 0.0)
+                    if isinstance(settings, dict)
+                    else 0.0
+                )
+                pad_cap_cell = (pad_cap_areal * dx * dy) if (use_hs and pad_cap_areal > 0.0) else 0.0
+                h_bool = (
+                    np.asarray(h_map, dtype=bool)
+                    if (pad_cap_cell > 0.0 and h_map is not None and np.any(h_map))
+                    else None
+                )
+                _mark_flipped_operator(op, (layer_count, rows, cols, h_bool, pad_cap_cell))
+            return res
+
+        _wrapped_builder._fabthermsim_side_wrapper = True  # type: ignore[attr-defined]
+        return _wrapped_builder
+
+    orig_build_compact = getattr(ts_mod, "build_compact_structured_operator", None)
+    if orig_build_compact is not None:
+        w_compact = _wrap_builder(orig_build_compact, is_compact=True)
+        ts_mod.build_compact_structured_operator = w_compact
+        _propagate_symbol(
+            ("headless_api", "thermal_plugin"),
+            "build_compact_structured_operator",
+            orig_build_compact,
+            w_compact,
+        )
+
+    orig_build_structured = ts_mod.build_structured_operator
+    w_structured = _wrap_builder(orig_build_structured, is_compact=False)
+    ts_mod.build_structured_operator = w_structured
+    _propagate_symbol(
+        ("headless_api", "thermal_plugin"),
+        "build_structured_operator",
+        orig_build_structured,
+        w_structured,
+        orig_alias_attr="_ORIG_BUILD_STRUCTURED_OPERATOR",
+    )
+
+    orig_build_stiffness = ts_mod.build_stiffness_matrix
+    w_stiffness = _wrap_builder(orig_build_stiffness, is_compact=False)
+    ts_mod.build_stiffness_matrix = w_stiffness
+    _propagate_symbol(
+        ("headless_api", "thermal_plugin"),
+        "build_stiffness_matrix",
+        orig_build_stiffness,
+        w_stiffness,
+    )
+
+    # 2. Thermal solvers (matrix-free and sparse)
+    def _wrap_solver(orig_fn: Any, *, op_param: str, has_capacity: bool, has_q_func: bool, has_snapshot: bool) -> Any:
+        orig_sig = inspect.signature(orig_fn)
+
+        @functools.wraps(orig_fn)
+        def _wrapped_solver(*args: Any, **kwargs: Any) -> Any:
+            bound = orig_sig.bind(*args, **kwargs)
+            op = bound.arguments.get(op_param)
+            meta = _get_flipped_operator_meta(op)
+            depth = _get_solve_depth()
+            if meta is None or depth > 0:
+                return orig_fn(*args, **kwargs)
+
+            layer_count, rows, cols, h_bool, pad_cap_cell = meta
+            if has_capacity and "C" in bound.arguments and bound.arguments["C"] is not None:
+                bound.arguments["C"] = _flip_z_capacity(
+                    bound.arguments["C"], layer_count, rows, cols, h_bool, pad_cap_cell
+                )
+            if "Q" in bound.arguments and bound.arguments["Q"] is not None:
+                bound.arguments["Q"] = _flip_z_power(
+                    bound.arguments["Q"], layer_count, rows, cols
+                )
+            if has_q_func and "Q_func" in bound.arguments and bound.arguments["Q_func"] is not None:
+                bound.arguments["Q_func"] = _flip_z_q_func(
+                    bound.arguments["Q_func"], layer_count, rows, cols
+                )
+            if has_snapshot and "snapshot_callback" in bound.arguments:
+                orig_snap_cb = bound.arguments["snapshot_callback"]
+                if callable(orig_snap_cb):
+                    def _unflipped_snap_cb(T_view: Any, t_elapsed: float, snap_idx: int) -> Any:
+                        t_arr = np.asarray(T_view)
+                        if t_arr.ndim == 3 and t_arr.shape[0] > 1:
+                            t_arr = np.ascontiguousarray(t_arr[::-1])
+                        return orig_snap_cb(t_arr, t_elapsed, snap_idx)
+
+                    bound.arguments["snapshot_callback"] = _unflipped_snap_cb
+
+            _set_solve_depth(depth + 1)
+            try:
+                res = orig_fn(*bound.args, **bound.kwargs)
+            finally:
+                _set_solve_depth(depth)
+            return _unflip_solver_result(res)
+
+        _wrapped_solver._fabthermsim_side_wrapper = True  # type: ignore[attr-defined]
+        return _wrapped_solver
+
+    for fn_name, op_param, has_cap, has_qf, has_snap in (
+        ("run_simulation_matrix_free", "operator", True, True, True),
+        ("run_steady_state_matrix_free", "operator", True, False, False),
+        ("run_simulation", "K", True, True, True),
+        ("run_steady_state", "K", False, False, False),
+    ):
+        orig_solver = getattr(ts_mod, fn_name, None)
+        if orig_solver is None:
+            continue
+        w_solver = _wrap_solver(
+            orig_solver,
+            op_param=op_param,
+            has_capacity=has_cap,
+            has_q_func=has_qf,
+            has_snapshot=has_snap,
+        )
+        setattr(ts_mod, fn_name, w_solver)
+        _propagate_symbol(("headless_api", "thermal_plugin"), fn_name, orig_solver, w_solver)
+
+    ts_mod._fabthermsim_side_patched = True  # type: ignore[attr-defined]
+
+
+def _patch_simulation_core_in_memory() -> None:
+    """Wrap ``simulation_core.compute_pad_rth_metrics`` for top-side heatsinks."""
+    sc_mod = importlib.import_module(f"{_UPSTREAM_PKG}.simulation_core")
+    if getattr(sc_mod, "_fabthermsim_side_patched", False):
+        return
+
+    orig_rth = sc_mod.compute_pad_rth_metrics
+    orig_sig = inspect.signature(orig_rth)
+
+    @functools.wraps(orig_rth)
+    def _wrapped_compute_pad_rth_metrics(*args: Any, **kwargs: Any) -> Any:
+        if _get_active_heatsink_side() != "top":
+            return orig_rth(*args, **kwargs)
+        bound = orig_sig.bind(*args, **kwargs)
+        hs_mask = bound.arguments.get("heatsink_mask")
+        t_final = bound.arguments.get("T_final")
+        if hs_mask is not None and t_final is not None:
+            hs_2d = np.asarray(hs_mask, dtype=bool)
+            if hs_2d.ndim == 2 and np.any(hs_2d):
+                rows, cols = hs_2d.shape
+                rc = rows * cols
+                t_arr = np.asarray(t_final, dtype=np.float64)
+                lc_arg = bound.arguments.get("layer_count")
+                if lc_arg is not None:
+                    n_layers = int(lc_arg)
+                elif t_arr.ndim == 3:
+                    n_layers = int(t_arr.shape[0])
+                elif rc > 0 and t_arr.size % rc == 0:
+                    n_layers = int(t_arr.size // rc)
+                else:
+                    n_layers = 0
+                if n_layers >= 2 and rc > 0 and n_layers * rc == t_arr.size:
+                    bound.arguments["T_final"] = np.ascontiguousarray(
+                        t_arr.reshape((n_layers, rows, cols))[::-1]
+                    )
+                    bound.arguments["pad_contributions"] = _flip_z_pad_contributions(
+                        bound.arguments["pad_contributions"], n_layers, rows, cols
+                    )
+                    return orig_rth(*bound.args, **bound.kwargs)
+        return orig_rth(*args, **kwargs)
+
+    _wrapped_compute_pad_rth_metrics._fabthermsim_side_wrapper = True  # type: ignore[attr-defined]
+    sc_mod.compute_pad_rth_metrics = _wrapped_compute_pad_rth_metrics
+    _propagate_symbol(
+        ("headless_api", "thermal_plugin"),
+        "compute_pad_rth_metrics",
+        orig_rth,
+        _wrapped_compute_pad_rth_metrics,
+    )
+    sc_mod._fabthermsim_side_patched = True  # type: ignore[attr-defined]
+
+
+def _patch_headless_api_and_plugin_in_memory() -> None:
+    """Wrap ``headless_api`` and (if loaded) ``thermal_plugin`` for ``heatsink_side``."""
+    hapi_mod = sys.modules.get(f"{_UPSTREAM_PKG}.headless_api")
+    if hapi_mod is not None and not getattr(hapi_mod, "_fabthermsim_side_patched", False):
+        orig_norm = hapi_mod.normalize_job_config
+        orig_norm_sig = inspect.signature(orig_norm)
+
+        @functools.wraps(orig_norm)
+        def _wrapped_normalize_job_config(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+            bound = orig_norm_sig.bind(*args, **kwargs)
+            job_config = bound.arguments.get("job_config")
+            raw_side = job_config.get("heatsink_side") if isinstance(job_config, dict) else None
+            side = normalize_heatsink_side(raw_side)
+            norm = orig_norm(*args, **kwargs)
+            norm["heatsink_side"] = side
+            return norm
+
+        _wrapped_normalize_job_config._fabthermsim_side_wrapper = True  # type: ignore[attr-defined]
+        hapi_mod.normalize_job_config = _wrapped_normalize_job_config
+
+        orig_validate = hapi_mod.validate_job
+
+        @functools.wraps(orig_validate)
+        def _wrapped_validate_job(
+            board_or_path: Any,
+            job_config: Optional[Dict[str, Any]] = None,
+        ) -> Dict[str, Any]:
+            eff_cfg = dict(job_config or {})
+            if eff_cfg.get("heatsink_side") is None and hasattr(board_or_path, "heatsink_side"):
+                eff_cfg["heatsink_side"] = getattr(board_or_path, "heatsink_side")
+            return orig_validate(board_or_path, eff_cfg)
+
+        _wrapped_validate_job._fabthermsim_side_wrapper = True  # type: ignore[attr-defined]
+        hapi_mod.validate_job = _wrapped_validate_job
+
+        orig_run = hapi_mod.run_headless_simulation
+        orig_run_sig = inspect.signature(orig_run)
+
+        @functools.wraps(orig_run)
+        def _wrapped_run_headless_simulation(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+            bound = orig_run_sig.bind(*args, **kwargs)
+            bound.apply_defaults()
+            board_or_path = bound.arguments.get("board_or_path")
+            job_cfg = bound.arguments.get("job_config")
+            cached_ctx = bound.arguments.get("cached_context")
+            side = _resolve_heatsink_side_from_args(board_or_path, job_cfg, cached_ctx)
+            eff_cfg = dict(job_cfg or {})
+            eff_cfg["heatsink_side"] = side
+            bound.arguments["job_config"] = eff_cfg
+            _push_active_heatsink_side(side)
+            try:
+                return orig_run(*bound.args, **bound.kwargs)
+            finally:
+                _pop_active_heatsink_side()
+
+        _wrapped_run_headless_simulation._fabthermsim_side_wrapper = True  # type: ignore[attr-defined]
+        hapi_mod.run_headless_simulation = _wrapped_run_headless_simulation
+
+        orig_summary = hapi_mod.build_semantic_summary
+        orig_summary_sig = inspect.signature(orig_summary)
+
+        @functools.wraps(orig_summary)
+        def _wrapped_build_semantic_summary(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+            bound = orig_summary_sig.bind(*args, **kwargs)
+            board = bound.arguments.get("board")
+            settings = bound.arguments.get("settings")
+            side = _resolve_heatsink_side_from_args(board, settings)
+            summary = orig_summary(*args, **kwargs)
+            if isinstance(summary, dict):
+                summary["heatsink_side"] = side
+                hs_dict = summary.get("heatsink")
+                if isinstance(hs_dict, dict):
+                    hs_dict["side"] = side
+            return summary
+
+        _wrapped_build_semantic_summary._fabthermsim_side_wrapper = True  # type: ignore[attr-defined]
+        hapi_mod.build_semantic_summary = _wrapped_build_semantic_summary
+
+        orig_self_rth_sparse = getattr(hapi_mod, "compute_self_rth_by_pad_sparse", None)
+        if orig_self_rth_sparse is not None:
+            orig_rth_sig = inspect.signature(orig_self_rth_sparse)
+
+            @functools.wraps(orig_self_rth_sparse)
+            def _wrapped_self_rth_sparse(*args: Any, **kwargs: Any) -> Any:
+                bound = orig_rth_sig.bind(*args, **kwargs)
+                k_mat = bound.arguments.get("K_matrix")
+                meta = _get_flipped_operator_meta(k_mat)
+                if meta is not None:
+                    layer_count, rows, cols, _, _ = meta
+                    bound.arguments["pad_contributions"] = _flip_z_pad_contributions(
+                        bound.arguments["pad_contributions"], layer_count, rows, cols
+                    )
+                    return orig_self_rth_sparse(*bound.args, **bound.kwargs)
+                return orig_self_rth_sparse(*args, **kwargs)
+
+            _wrapped_self_rth_sparse._fabthermsim_side_wrapper = True  # type: ignore[attr-defined]
+            hapi_mod.compute_self_rth_by_pad_sparse = _wrapped_self_rth_sparse
+            _propagate_symbol(
+                ("thermal_plugin",),
+                "compute_self_rth_by_pad_sparse",
+                orig_self_rth_sparse,
+                _wrapped_self_rth_sparse,
+            )
+
+        hapi_mod._fabthermsim_side_patched = True  # type: ignore[attr-defined]
+
+    tp_mod = sys.modules.get(f"{_UPSTREAM_PKG}.thermal_plugin")
+    if tp_mod is not None and not getattr(tp_mod, "_fabthermsim_side_patched", False):
+        orig_cache_key = getattr(tp_mod, "_build_operator_cache_key", None)
+        if orig_cache_key is not None:
+            orig_ck_sig = inspect.signature(orig_cache_key)
+
+            @functools.wraps(orig_cache_key)
+            def _wrapped_build_operator_cache_key(*args: Any, **kwargs: Any) -> Any:
+                orig_key = orig_cache_key(*args, **kwargs)
+                try:
+                    bound = orig_ck_sig.bind(*args, **kwargs)
+                    settings = bound.arguments.get("settings")
+                except Exception:
+                    settings = kwargs.get("settings")
+                side = normalize_heatsink_side(
+                    settings.get("heatsink_side") if isinstance(settings, dict) else None
+                )
+                return f"{orig_key}:hs_{side}"
+
+            _wrapped_build_operator_cache_key._fabthermsim_side_wrapper = True  # type: ignore[attr-defined]
+            tp_mod._build_operator_cache_key = _wrapped_build_operator_cache_key
+
+        plugin_cls = getattr(tp_mod, "ThermalPlugin", None)
+        if plugin_cls is not None and hasattr(plugin_cls, "_run_simulation"):
+            orig_plugin_run = plugin_cls._run_simulation
+            orig_pr_sig = inspect.signature(orig_plugin_run)
+
+            @functools.wraps(orig_plugin_run)
+            def _wrapped_plugin_run_simulation(*args: Any, **kwargs: Any) -> Any:
+                bound = orig_pr_sig.bind(*args, **kwargs)
+                board = bound.arguments.get("board")
+                settings = bound.arguments.get("settings")
+                side = _resolve_heatsink_side_from_args(board, settings)
+                eff_settings = dict(settings or {})
+                eff_settings["heatsink_side"] = side
+                bound.arguments["settings"] = eff_settings
+                _push_active_heatsink_side(side)
+                try:
+                    return orig_plugin_run(*bound.args, **bound.kwargs)
+                finally:
+                    _pop_active_heatsink_side()
+
+            _wrapped_plugin_run_simulation._fabthermsim_side_wrapper = True  # type: ignore[attr-defined]
+            plugin_cls._run_simulation = _wrapped_plugin_run_simulation
+
+        tp_mod._fabthermsim_side_patched = True  # type: ignore[attr-defined]
+
+
+def _patch_heatsink_side_in_memory() -> None:
+    """Install all in-memory wrappers needed for exact ``heatsink_side='top'`` solves."""
+    global _HEATSINK_SIDE_PATCHED
+    _patch_thermal_solver_in_memory()
+    _patch_simulation_core_in_memory()
+    _patch_headless_api_and_plugin_in_memory()
+    _HEATSINK_SIDE_PATCHED = True
+
+
 def init_upstream(headless: bool = True, force_shim: bool = False) -> ModuleType:
     """Initialize ``pcbnew`` compatibility and import the upstream package.
 
@@ -394,6 +1032,7 @@ def init_upstream(headless: bool = True, force_shim: bool = False) -> ModuleType
     pkg = importlib.import_module(_UPSTREAM_PKG)
     _patch_stackup_parser_in_memory()
     _patch_geometry_mapper_in_memory()
+    _patch_heatsink_side_in_memory()
     _INITIALIZED = True
     return pkg
 
@@ -417,6 +1056,7 @@ def get_upstream_module(submodule_name: str, *, headless: bool = True) -> Module
     mod = importlib.import_module(f"{_UPSTREAM_PKG}.{submodule_name}")
     _patch_stackup_parser_in_memory()
     _patch_geometry_mapper_in_memory()
+    _patch_heatsink_side_in_memory()
     return mod
 
 
@@ -482,6 +1122,7 @@ def load_board(
     ] = None,
     stackup_override: Optional[Dict[str, Any]] = None,
     force_shim: bool = False,
+    heatsink_side: Optional[str] = None,
 ) -> Any:
     """Load an IPC-2581 (or ``.kicad_pcb`` when KiCad is present) board object.
 
@@ -499,6 +1140,10 @@ def load_board(
         or ``dielectric_gaps_mm``.
     force_shim : bool, optional
         Force ``pcbnew_shim`` even if real KiCad ``pcbnew`` is installed.
+    heatsink_side : str, optional
+        Heatsink mounting side: ``"bottom"`` (default) or ``"top"``. When omitted
+        and ``board_or_path`` is already an :class:`IPC2581Board`, its existing
+        ``heatsink_side`` is preserved.
 
     Returns
     -------
@@ -511,13 +1156,18 @@ def load_board(
         if heatsink_regions:
             for region in heatsink_regions:
                 board_or_path.add_heatsink_region(region)
+        if heatsink_side is not None:
+            board_or_path.heatsink_side = normalize_heatsink_side(heatsink_side)
         return board_or_path
+
+    eff_side = normalize_heatsink_side(heatsink_side)
 
     if isinstance(board_or_path, IPC2581Document):
         return adapt_document_to_board(
             board_or_path,
             heatsink_regions=heatsink_regions,
             stackup_override=stackup_override,
+            heatsink_side=eff_side,
         )
 
     path_obj = Path(str(board_or_path))
@@ -530,9 +1180,16 @@ def load_board(
             doc,
             heatsink_regions=heatsink_regions,
             stackup_override=stackup_override,
+            heatsink_side=eff_side,
         )
 
-    return pcb.LoadBoard(str(path_obj))
+    board = pcb.LoadBoard(str(path_obj))
+    if heatsink_side is not None:
+        try:
+            setattr(board, "heatsink_side", eff_side)
+        except Exception:
+            pass
+    return board
 
 
 def _read_git_head_short(repo_dir: Path) -> str:
@@ -621,6 +1278,7 @@ def __getattr__(name: str) -> Any:
 
 __all__ = [
     "IPC2581_EXTENSIONS",
+    "normalize_heatsink_side",
     "get_upstream_dir",
     "is_ipc2581_path",
     "ensure_pcbnew_shim",

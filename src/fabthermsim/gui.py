@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import inspect
 import os
 from pathlib import Path
 import sys
@@ -21,12 +22,46 @@ import traceback
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from . import api, upstream_bridge
-from .board_canvas import (
-    create_board_viewer_widget_class,
-    create_visual_pad_picker_dialog_class,
-)
+from .board_canvas import create_board_viewer_widget_class
 from .board_view_model import BoardSelectionState, BoardViewModel
 from .ipc2581 import IPC2581Document, parse_ipc2581
+
+
+HEATSINK_SIDE_OPTIONS: Tuple[Tuple[str, str], ...] = (
+    ("bottom", "Bottom (B.Cu)"),
+    ("top", "Top (F.Cu)"),
+)
+
+
+def normalize_heatsink_side(value: Optional[str]) -> str:
+    """Normalize a heatsink side value to ``'bottom'`` or ``'top'``."""
+    api_fn = getattr(api, "normalize_heatsink_side", None)
+    if callable(api_fn):
+        return str(api_fn(value))
+    raw = str(value or "bottom").strip().lower()
+    if raw in ("bottom", "b.cu", "bcu", "bot"):
+        return "bottom"
+    if raw in ("top", "f.cu", "fcu"):
+        return "top"
+    raise ValueError(
+        f"Unsupported heatsink_side {value!r}; expected 'bottom' or 'top'."
+    )
+
+
+def _heatsink_side_label(side: str) -> str:
+    norm = normalize_heatsink_side(side)
+    for key, label in HEATSINK_SIDE_OPTIONS:
+        if key == norm:
+            return label
+    return "Bottom (B.Cu)"
+
+
+def _heatsink_side_index(side: str) -> int:
+    norm = normalize_heatsink_side(side)
+    for idx, (key, _) in enumerate(HEATSINK_SIDE_OPTIONS):
+        if key == norm:
+            return idx
+    return 0
 
 
 WX_INSTALL_MESSAGE = (
@@ -125,13 +160,6 @@ class StandaloneThermalController:
         self._orig_pad_picker_cls = getattr(
             self._gui_dialogs_mod, "PadPickerDialog", None
         )
-        self._visual_pad_picker_cls = create_visual_pad_picker_dialog_class(
-            self.wx,
-            view_model_provider=lambda: self.view_model,
-        )
-        # Wire interactive 2D VisualPadPickerDialog in memory without modifying
-        # upstream/KiCad_Thermal_Sim/gui_dialogs.py.
-        self._gui_dialogs_mod.PadPickerDialog = self._visual_pad_picker_cls
 
         self.plugin = self._thermal_plugin_mod.ThermalPlugin()
         self.plugin.defaults()
@@ -140,6 +168,7 @@ class StandaloneThermalController:
         self.document: Optional[IPC2581Document] = None
         self.board: Optional[Any] = None
         self.heatsink_regions: List[Dict[str, Any]] = []
+        self.heatsink_side: str = "bottom"
         self.stackup_override: Optional[Dict[str, Any]] = None
 
         self.copper_ids: List[int] = []
@@ -230,6 +259,8 @@ class StandaloneThermalController:
         total_eco1 = _count_eco1_drawings(board, eco1_id)
         native_eco1 = max(0, total_eco1 - len(self.heatsink_regions))
 
+        setattr(board, "heatsink_side", self.heatsink_side)
+
         self.board_summary = {
             "board_path": str(self.board_path or ""),
             "board_name": os.path.basename(self.board_path) if self.board_path else "Unsaved board",
@@ -247,6 +278,7 @@ class StandaloneThermalController:
             "native_eco1_count": native_eco1,
             "custom_heatsink_count": len(self.heatsink_regions),
             "total_eco1_count": total_eco1,
+            "heatsink_side": self.heatsink_side,
             "suggested_res_mm": self.suggested_res,
         }
 
@@ -257,16 +289,37 @@ class StandaloneThermalController:
             board_pads=self.board_pads,
             heatsink_regions=self.heatsink_regions,
         )
+        if hasattr(self.view_model, "update_heatsink_side"):
+            self.view_model.update_heatsink_side(self.heatsink_side)
+        else:
+            self.view_model.heatsink_side = self.heatsink_side
         if self.selection_state is None:
             self.selection_state = BoardSelectionState.from_view_model(self.view_model)
         else:
             self.selection_state.sync_with_view_model(self.view_model)
+
+    def _load_board_with_side(self, source: Any) -> Any:
+        """Call ``upstream_bridge.load_board`` passing ``heatsink_side`` when supported."""
+        kwargs: Dict[str, Any] = {
+            "heatsink_regions": self.heatsink_regions or None,
+            "stackup_override": self.stackup_override,
+        }
+        try:
+            params = inspect.signature(upstream_bridge.load_board).parameters
+            if "heatsink_side" in params:
+                kwargs["heatsink_side"] = self.heatsink_side
+        except (TypeError, ValueError):
+            pass
+        board = upstream_bridge.load_board(source, **kwargs)
+        setattr(board, "heatsink_side", self.heatsink_side)
+        return board
 
     def load_file(
         self,
         board_path: str | Path,
         heatsink_regions: Optional[Sequence[api.HeatsinkRegionInput]] = None,
         stackup_override: Optional[Dict[str, Any]] = None,
+        heatsink_side: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Load an IPC-2581 (or KiCad) file and return its board summary.
 
@@ -278,6 +331,8 @@ class StandaloneThermalController:
             Optional initial heatsink rectangles in KiCad Y-down mm.
         stackup_override : dict, optional
             Optional stackup thickness overrides.
+        heatsink_side : str, optional
+            Optional heatsink side (``'bottom'`` or ``'top'``).
 
         Returns
         -------
@@ -292,24 +347,36 @@ class StandaloneThermalController:
         self.board_path = str(path_obj)
         self.heatsink_regions = api.normalize_heatsink_regions(heatsink_regions)
         self.stackup_override = dict(stackup_override) if stackup_override else None
+        if heatsink_side is not None:
+            self.heatsink_side = normalize_heatsink_side(heatsink_side)
 
         if upstream_bridge.is_ipc2581_path(path_obj):
             self.document = parse_ipc2581(path_obj)
-            self.board = upstream_bridge.load_board(
-                self.document,
-                heatsink_regions=self.heatsink_regions or None,
-                stackup_override=self.stackup_override,
-            )
+            self.board = self._load_board_with_side(self.document)
         else:
             self.document = None
-            self.board = upstream_bridge.load_board(
-                path_obj,
-                heatsink_regions=self.heatsink_regions or None,
-                stackup_override=self.stackup_override,
-            )
+            self.board = self._load_board_with_side(path_obj)
 
         self._refresh_board_metadata()
         return dict(self.board_summary)
+
+    def set_heatsink_side(self, side: Optional[str]) -> Dict[str, Any]:
+        """Set active heatsink side (``'bottom'`` or ``'top'``) and sync board/view model."""
+        norm = normalize_heatsink_side(side)
+        self.heatsink_side = norm
+        self._clear_plugin_caches()
+        if self.board is not None:
+            setattr(self.board, "heatsink_side", norm)
+        if self.view_model is not None:
+            if hasattr(self.view_model, "update_heatsink_side"):
+                self.view_model.update_heatsink_side(norm)
+            else:
+                self.view_model.heatsink_side = norm
+                self.view_model.heatsink_version += 1
+        if self.board_summary:
+            self.board_summary["heatsink_side"] = norm
+            return dict(self.board_summary)
+        return {"heatsink_side": norm}
 
     def set_heatsink_regions(
         self, regions: Sequence[api.HeatsinkRegionInput]
@@ -322,17 +389,9 @@ class StandaloneThermalController:
         self._clear_plugin_caches()
 
         if self.document is not None:
-            self.board = upstream_bridge.load_board(
-                self.document,
-                heatsink_regions=self.heatsink_regions or None,
-                stackup_override=self.stackup_override,
-            )
+            self.board = self._load_board_with_side(self.document)
         elif self.board_path:
-            self.board = upstream_bridge.load_board(
-                self.board_path,
-                heatsink_regions=self.heatsink_regions or None,
-                stackup_override=self.stackup_override,
-            )
+            self.board = self._load_board_with_side(self.board_path)
 
         self._refresh_board_metadata()
         return dict(self.board_summary)
@@ -429,22 +488,48 @@ class StandaloneThermalController:
             defaults.pop("power_pads", None)
         if self.heatsink_regions:
             defaults["use_heatsink"] = True
+        defaults["heatsink_side"] = self.heatsink_side
 
         def selection_provider() -> List[Dict[str, Any]]:
-            dlg_parent = getattr(self.plugin, "settings_dialog", None) or parent_window
-            return self.pick_pads(
-                parent_window=dlg_parent,
-                title="Pick Heat-Source / Terminal Pads",
+            descs = self.get_selected_pad_descriptors()
+            if descs:
+                return [dict(d) for d in descs]
+            hint = (
+                "No pads selected on the 2D board. Click or drag-select pads "
+                "in the main 2D PCB viewer, or use 'Pick...' in Current Heating."
             )
+            target_win = self.host_window or parent_window
+            if target_win is not None and hasattr(target_win, "SetStatusText"):
+                try:
+                    target_win.SetStatusText(hint)
+                except Exception:
+                    pass
+            return []
+
+        def preview_callback(settings: Dict[str, Any], layers: List[str]) -> Any:
+            eff_settings = dict(settings or {})
+            eff_settings["heatsink_side"] = self.heatsink_side
+            if self.board is not None:
+                setattr(self.board, "heatsink_side", self.heatsink_side)
+            return self.plugin.generate_preview(eff_settings, layers)
+
+        def save_settings_callback(settings: Dict[str, Any]) -> None:
+            eff_settings = dict(settings or {})
+            eff_settings["heatsink_side"] = self.heatsink_side
+            self.plugin._save_settings(eff_settings)
 
         def run_callback(settings: Dict[str, Any]) -> None:
-            self.plugin._save_settings(settings)
-            pad_lookup = self.plugin._maybe_build_pad_lookup(board, settings)
+            eff_settings = dict(settings or {})
+            eff_settings["heatsink_side"] = self.heatsink_side
+            if self.board is not None:
+                setattr(self.board, "heatsink_side", self.heatsink_side)
+            self.plugin._save_settings(eff_settings)
+            pad_lookup = self.plugin._maybe_build_pad_lookup(board, eff_settings)
             power_pads = self.plugin._resolve_power_pad_objects(
-                board, settings, legacy_pads=pads_list, pad_lookup=pad_lookup
+                board, eff_settings, legacy_pads=pads_list, pad_lookup=pad_lookup
             )
             current_pads = self.plugin._resolve_current_pad_objects(
-                board, settings, pad_lookup=pad_lookup
+                board, eff_settings, pad_lookup=pad_lookup
             )
             focus_pads = self.plugin._unique_pads(power_pads + current_pads)
             try:
@@ -454,7 +539,7 @@ class StandaloneThermalController:
                     layer_names,
                     bbox,
                     pads_list,
-                    settings,
+                    eff_settings,
                     stack_info,
                     pad_names,
                     zone_refill_s=0.0,
@@ -477,7 +562,11 @@ class StandaloneThermalController:
             self._clear_plugin_caches()
 
         def preflight_callback(settings: Dict[str, Any]) -> Any:
-            return self.plugin._preflight(board, copper_ids, bbox, settings)
+            eff_settings = dict(settings or {})
+            eff_settings["heatsink_side"] = self.heatsink_side
+            if self.board is not None:
+                setattr(self.board, "heatsink_side", self.heatsink_side)
+            return self.plugin._preflight(board, copper_ids, bbox, eff_settings)
 
         w_mm = float(self.board_summary.get("width_mm", 0.0))
         h_mm = float(self.board_summary.get("height_mm", 0.0))
@@ -488,13 +577,13 @@ class StandaloneThermalController:
             "selected_count": len(initial_power_pads),
             "suggested_res": self.suggested_res,
             "layer_names": layer_names,
-            "preview_callback": self.plugin.generate_preview,
+            "preview_callback": preview_callback,
             "selection_provider": selection_provider,
             "run_callback": run_callback,
             "close_callback": close_callback,
             "preflight_callback": preflight_callback,
             "load_settings_callback": self.plugin._load_settings,
-            "save_settings_callback": self.plugin._save_settings,
+            "save_settings_callback": save_settings_callback,
             "stackup_details": self.stackup_details,
             "pad_names": pad_names,
             "initial_power_pads": initial_power_pads,
@@ -561,6 +650,25 @@ class StandaloneThermalController:
                 dlg.Destroy()
         return dlg
 
+    def send_selected_to_heat_sources(self, parent_window: Optional[Any] = None) -> bool:
+        """Add main-board selected pads to open ``SettingsDialog``, or open it."""
+        if self.board is None:
+            return False
+        descs = self.get_selected_pad_descriptors()
+        if not descs:
+            return False
+        existing = getattr(self.plugin, "settings_dialog", None)
+        if existing is not None:
+            try:
+                if hasattr(existing, "_on_power_add_selection"):
+                    existing._on_power_add_selection(None)
+                existing.Raise()
+                return True
+            except Exception:
+                self.plugin.settings_dialog = None
+        self.open_settings_dialog(parent_window=parent_window)
+        return True
+
 
 def create_heatsink_regions_dialog_class(wx: Any) -> type:
     """Create the ``HeatsinkRegionsDialog`` subclass bound to ``wx``."""
@@ -574,6 +682,7 @@ def create_heatsink_regions_dialog_class(wx: Any) -> type:
             initial_regions: Sequence[Dict[str, Any]],
             board_bbox_mm: Tuple[float, float, float, float],
             native_eco1_count: int = 0,
+            initial_heatsink_side: str = "bottom",
         ) -> None:
             style = getattr(wx, "DEFAULT_DIALOG_STYLE", 0) | getattr(wx, "RESIZE_BORDER", 0)
             super().__init__(parent, title="Define Heatsink Region(s)", style=style)
@@ -581,6 +690,7 @@ def create_heatsink_regions_dialog_class(wx: Any) -> type:
             self._regions: List[Dict[str, Any]] = [
                 copy.deepcopy(r) for r in api.normalize_heatsink_regions(initial_regions)
             ]
+            self._heatsink_side: str = normalize_heatsink_side(initial_heatsink_side)
             self._board_bbox = board_bbox_mm
             bx0, by0, bw, bh = board_bbox_mm
 
@@ -591,6 +701,21 @@ def create_heatsink_regions_dialog_class(wx: Any) -> type:
                 f"Native IPC-2581 Eco1 shapes detected: {native_eco1_count}."
             )
             sizer.Add(wx.StaticText(self, label=info_text), 0, wx.EXPAND | wx.ALL, 10)
+
+            side_row = wx.BoxSizer(wx.HORIZONTAL)
+            side_row.Add(
+                wx.StaticText(self, label="Heatsink Side:"),
+                0,
+                wx.ALIGN_CENTER_VERTICAL | wx.RIGHT,
+                6,
+            )
+            self.heatsink_side_choice = wx.Choice(
+                self,
+                choices=[label for _, label in HEATSINK_SIDE_OPTIONS],
+            )
+            self.heatsink_side_choice.SetSelection(_heatsink_side_index(self._heatsink_side))
+            side_row.Add(self.heatsink_side_choice, 0, wx.EXPAND)
+            sizer.Add(side_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
 
             self.region_list = wx.ListCtrl(self, style=getattr(wx, "LC_REPORT", 0))
             for idx, (col_name, width) in enumerate(
@@ -779,6 +904,13 @@ def create_heatsink_regions_dialog_class(wx: Any) -> type:
             """Return deep copies of configured heatsink region dictionaries."""
             return [copy.deepcopy(r) for r in self._regions]
 
+        def get_heatsink_side(self) -> str:
+            """Return selected heatsink side (``'bottom'`` or ``'top'``)."""
+            idx = self.heatsink_side_choice.GetSelection()
+            if 0 <= idx < len(HEATSINK_SIDE_OPTIONS):
+                return HEATSINK_SIDE_OPTIONS[idx][0]
+            return self._heatsink_side
+
     return HeatsinkRegionsDialog
 
 
@@ -803,6 +935,9 @@ def create_main_frame_class(wx: Any) -> type:
             if hasattr(self, "SetMinSize"):
                 self.SetMinSize((820, 560))
             self.controller = controller
+            self.controller.host_window = self
+            if getattr(self.controller, "plugin", None) is not None:
+                self.controller.plugin.host_window = self
             self._build_menu()
             self._build_ui()
             try:
@@ -865,17 +1000,48 @@ def create_main_frame_class(wx: Any) -> type:
             summary_box.Add(self.lbl_dimensions, 0, wx.EXPAND | wx.ALL, 6)
             self.lbl_counts = wx.StaticText(summary_parent, label="")
             summary_box.Add(self.lbl_counts, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
+            sel_row = wx.BoxSizer(wx.HORIZONTAL)
             self.lbl_selected_pads = wx.StaticText(
                 summary_parent,
-                label="Click or drag-box pads on the 2D board to pre-select heat sources.",
+                label="Click or drag-select pads on the board, then use 'Add Selected' in Simulation Settings.",
             )
-            summary_box.Add(
-                self.lbl_selected_pads, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 6
+            sel_row.Add(
+                self.lbl_selected_pads, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6
             )
+            self.btn_send_heat_sources = wx.Button(
+                summary_parent, label="-> Heat Sources"
+            )
+            if hasattr(self.btn_send_heat_sources, "SetToolTip"):
+                self.btn_send_heat_sources.SetToolTip(
+                    "Send selected 2D board pads to Simulation Settings -> Heat Sources"
+                )
+            self.btn_send_heat_sources.Bind(
+                wx.EVT_BUTTON, self._on_send_to_heat_sources
+            )
+            sel_row.Add(self.btn_send_heat_sources, 0, wx.ALIGN_CENTER_VERTICAL)
+            summary_box.Add(sel_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
+
+            hs_row = wx.BoxSizer(wx.HORIZONTAL)
+            hs_row.Add(
+                wx.StaticText(summary_parent, label="Heatsink Side:"),
+                0,
+                wx.ALIGN_CENTER_VERTICAL | wx.RIGHT,
+                6,
+            )
+            self.heatsink_side_choice = wx.Choice(
+                summary_parent,
+                choices=[label for _, label in HEATSINK_SIDE_OPTIONS],
+            )
+            self.heatsink_side_choice.SetSelection(
+                _heatsink_side_index(self.controller.heatsink_side)
+            )
+            self.heatsink_side_choice.Bind(
+                wx.EVT_CHOICE, self._on_heatsink_side_changed
+            )
+            hs_row.Add(self.heatsink_side_choice, 0, wx.RIGHT, 8)
             self.lbl_heatsink_hint = wx.StaticText(summary_parent, label="")
-            summary_box.Add(
-                self.lbl_heatsink_hint, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 6
-            )
+            hs_row.Add(self.lbl_heatsink_hint, 1, wx.ALIGN_CENTER_VERTICAL)
+            summary_box.Add(hs_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
 
             te_style = getattr(wx, "TE_MULTILINE", 0) | getattr(wx, "TE_READONLY", 0)
             self.txt_stackup = wx.TextCtrl(summary_parent, value="", style=te_style)
@@ -919,10 +1085,14 @@ def create_main_frame_class(wx: Any) -> type:
         def _update_selected_pads_label(self) -> None:
             """Refresh the compact summary of pads selected on the 2D board."""
             descs = self.controller.get_selected_pad_descriptors()
+            if hasattr(self, "btn_send_heat_sources"):
+                self.btn_send_heat_sources.Enable(
+                    self.controller.board is not None and bool(descs)
+                )
             if not descs:
                 self.lbl_selected_pads.SetLabel(
-                    "Selected 2D pads: none (click or drag-box pads on the board, "
-                    "or use Pick... inside Settings)."
+                    "Selected on board: none — click or drag-select pads on the board, "
+                    "then use 'Add Selected' in Simulation Settings."
                 )
                 return
             preview = ", ".join(
@@ -931,7 +1101,7 @@ def create_main_frame_class(wx: Any) -> type:
             if len(descs) > 6:
                 preview += f", +{len(descs) - 6} more"
             self.lbl_selected_pads.SetLabel(
-                f"Selected 2D pads ({len(descs)}): {preview}"
+                f"Selected on board ({len(descs)}): {preview}"
             )
 
         def refresh_summary(self, fit_board: bool = True) -> None:
@@ -940,6 +1110,10 @@ def create_main_frame_class(wx: Any) -> type:
             has_board = bool(summary)
             self.btn_heatsink.Enable(has_board)
             self.btn_configure.Enable(has_board)
+            if hasattr(self, "heatsink_side_choice"):
+                self.heatsink_side_choice.SetSelection(
+                    _heatsink_side_index(self.controller.heatsink_side)
+                )
 
             if not has_board:
                 self.txt_board_path.SetValue("")
@@ -947,10 +1121,10 @@ def create_main_frame_class(wx: Any) -> type:
                 self.lbl_counts.SetLabel(
                     "Open an IPC-2581 (.xml, .cvg, .zip) file to inspect stackup, pads, and nets."
                 )
-                self.lbl_selected_pads.SetLabel(
-                    "Click or drag-box pads on the 2D board to pre-select heat sources."
+                self._update_selected_pads_label()
+                self.lbl_heatsink_hint.SetLabel(
+                    f"Active side: {_heatsink_side_label(self.controller.heatsink_side)}"
                 )
-                self.lbl_heatsink_hint.SetLabel("")
                 self.txt_stackup.SetValue("")
                 if hasattr(self, "board_viewer"):
                     self.board_viewer.set_view_model(None, fit=False)
@@ -979,14 +1153,15 @@ def create_main_frame_class(wx: Any) -> type:
                 f"{summary.get('custom_heatsink_count', 0)} custom)"
             )
             self._update_selected_pads_label()
+            side_lbl = _heatsink_side_label(self.controller.heatsink_side)
             if summary.get("total_eco1_count", 0) == 0:
                 self.lbl_heatsink_hint.SetLabel(
-                    "Tip: No User.Eco1 thermal-pad shapes detected in IPC-2581. "
-                    "Use 'Heatsink Rect' or 'Heatsink Poly' on the 2D board, or 'Define Heatsink Region(s)...'."
+                    f"Side: {side_lbl} | Tip: No User.Eco1 shapes detected. "
+                    "Use 'Heatsink Rect', 'Heatsink Poly', or 'Define Heatsink Region(s)...'."
                 )
             else:
                 self.lbl_heatsink_hint.SetLabel(
-                    "Heatsink thermal-pad boundary shapes are ready on User.Eco1."
+                    f"Side: {side_lbl} | User.Eco1 thermal-pad boundary shapes ready."
                 )
             self.txt_stackup.SetValue(
                 self.controller.stackup_details or "Stackup details unavailable."
@@ -997,14 +1172,35 @@ def create_main_frame_class(wx: Any) -> type:
                     fit=fit_board,
                     selection_state=self.controller.selection_state,
                 )
+                self.board_viewer.update_heatsink_side(self.controller.heatsink_side)
             try:
                 self.SetStatusText(
                     f"Loaded {summary.get('board_name', '')} "
                     f"({summary.get('layer_count', 0)} layers, "
-                    f"{summary.get('pad_count', 0)} pads)"
+                    f"{summary.get('pad_count', 0)} pads, "
+                    f"Heatsink: {side_lbl})"
                 )
             except Exception:
                 pass
+
+        def _on_heatsink_side_changed(self, event: Any) -> None:
+            _ = event
+            idx = self.heatsink_side_choice.GetSelection()
+            side = HEATSINK_SIDE_OPTIONS[idx][0] if 0 <= idx < len(HEATSINK_SIDE_OPTIONS) else "bottom"
+            self.controller.set_heatsink_side(side)
+            if hasattr(self, "board_viewer"):
+                self.board_viewer.update_heatsink_side(self.controller.heatsink_side)
+            self.refresh_summary(fit_board=False)
+
+        def _on_send_to_heat_sources(self, event: Any) -> None:
+            _ = event
+            if not self.controller.send_selected_to_heat_sources(parent_window=self):
+                try:
+                    self.SetStatusText(
+                        "Select one or more pads on the 2D board first."
+                    )
+                except Exception:
+                    pass
 
         def _on_viewer_selection_changed(self, pads: List[Any]) -> None:
             _ = pads
@@ -1030,6 +1226,7 @@ def create_main_frame_class(wx: Any) -> type:
                     path,
                     heatsink_regions=self.controller.heatsink_regions or None,
                     stackup_override=self.controller.stackup_override,
+                    heatsink_side=self.controller.heatsink_side,
                 )
                 self.refresh_summary()
                 return True
@@ -1079,13 +1276,16 @@ def create_main_frame_class(wx: Any) -> type:
                 initial_regions=self.controller.heatsink_regions,
                 board_bbox_mm=bbox_tuple,
                 native_eco1_count=int(summary.get("native_eco1_count", 0)),
+                initial_heatsink_side=self.controller.heatsink_side,
             )
             try:
                 if dlg.ShowModal() != wx.ID_OK:
                     return
                 regions = dlg.get_regions()
+                side = dlg.get_heatsink_side()
             finally:
                 dlg.Destroy()
+            self.controller.set_heatsink_side(side)
             self.controller.set_heatsink_regions(regions)
             self.refresh_summary(fit_board=False)
 
@@ -1130,6 +1330,7 @@ def launch_gui(
     board_path: Optional[Union[str, Path]] = None,
     heatsink_regions: Optional[Sequence[api.HeatsinkRegionInput]] = None,
     stackup_override: Optional[Dict[str, Any]] = None,
+    heatsink_side: str = "bottom",
     *,
     wx_module: Optional[Any] = None,
     start_mainloop: bool = True,
@@ -1144,6 +1345,8 @@ def launch_gui(
         Optional initial heatsink rectangles on ``User.Eco1``.
     stackup_override : dict, optional
         Optional stackup overrides.
+    heatsink_side : str, optional
+        Heatsink attachment side (``'bottom'`` or ``'top'``).
     wx_module : module, optional
         Optional ``wx`` module injection (used in unit tests).
     start_mainloop : bool, optional
@@ -1165,6 +1368,7 @@ def launch_gui(
         app = wx.App(False)
 
     controller = StandaloneThermalController(wx_module=wx)
+    controller.set_heatsink_side(heatsink_side)
     if heatsink_regions:
         controller.heatsink_regions = api.normalize_heatsink_regions(heatsink_regions)
     if stackup_override:
@@ -1205,6 +1409,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         metavar="X1,Y1;X2,Y2;...",
         help="Initial User.Eco1 heatsink polygon vertices in KiCad Y-down mm.",
     )
+    parser.add_argument(
+        "--heatsink-side",
+        choices=("bottom", "top"),
+        default="bottom",
+        help="Heatsink attachment side: 'bottom' (B.Cu, default) or 'top' (F.Cu).",
+    )
     args = parser.parse_args(argv)
 
     regions: Optional[List[Dict[str, Any]]] = None
@@ -1217,7 +1427,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             sys.stderr.write(f"Error: {exc}\n")
             return 2
 
-    return launch_gui(board_path=args.board, heatsink_regions=regions)
+    return launch_gui(
+        board_path=args.board,
+        heatsink_regions=regions,
+        heatsink_side=args.heatsink_side,
+    )
 
 
 if __name__ == "__main__":

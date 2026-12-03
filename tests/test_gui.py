@@ -766,14 +766,17 @@ def test_controller_load_heatsink_and_upstream_settings_dialog(
     preflight_res = dlg.preflight_callback(values)
     assert preflight_res.ready is True, preflight_res.errors
 
-    # Verify selection_provider invokes PadPickerDialog and returns selected pads
-    monkeypatch.setattr(
-        ctrl._gui_dialogs_mod.PadPickerDialog,
-        "get_selected_pads",
-        lambda self: [dict(ctrl.board_pads[0])],
-    )
+    # Verify upstream PadPickerDialog is NOT replaced with a duplicate 2D board
+    assert ctrl._gui_dialogs_mod.PadPickerDialog is ctrl._orig_pad_picker_cls
+
+    # Verify selection_provider returns [] cleanly when no main-board pads are selected
+    assert dlg.selection_provider() == []
+
+    # Select a pad on the main 2D board and verify selection_provider returns it directly
+    ctrl.set_selected_pad_keys([ctrl.board_pads[0]["pad_key"]])
     picked = dlg.selection_provider()
     assert len(picked) == 1
+    assert picked[0]["pad_key"] == ctrl.board_pads[0]["pad_key"]
 
     # Verify run_callback invokes plugin._run_simulation with resolved focus pads
     called = {}
@@ -933,59 +936,158 @@ def test_main_frame_heatsink_drag_syncs_controller_and_settings(
     frame._on_close(None)
 
 
-def test_visual_pad_picker_wired_for_heat_sources_and_current_heating(
+def test_single_board_selection_provider_and_list_pad_picker(
     fake_wx: _FakeWx, gui_board_xml: Path, monkeypatch: pytest.MonkeyPatch
 ):
     ctrl = gui.StandaloneThermalController(wx_module=fake_wx)
     ctrl.load_file(gui_board_xml)
+    FrameCls = gui.create_main_frame_class(fake_wx)
+    frame = FrameCls(ctrl)
 
-    # Strategy C: upstream PadPickerDialog is wired in memory to VisualPadPickerDialog
-    assert ctrl._gui_dialogs_mod.PadPickerDialog is ctrl._visual_pad_picker_cls
+    # Upstream PadPickerDialog must remain the lightweight list-only dialog (no 2D board)
+    assert ctrl._gui_dialogs_mod.PadPickerDialog is ctrl._orig_pad_picker_cls
+    assert not hasattr(ctrl, "_visual_pad_picker_cls")
 
-    dlg = ctrl.open_settings_dialog()
     picker_instances = []
-    orig_init = ctrl._visual_pad_picker_cls.__init__
+    orig_picker_init = ctrl._gui_dialogs_mod.PadPickerDialog.__init__
 
-    def _spy_init(self_dlg, *args, **kwargs):
-        orig_init(self_dlg, *args, **kwargs)
+    def _spy_picker_init(self_dlg, *args, **kwargs):
+        orig_picker_init(self_dlg, *args, **kwargs)
         picker_instances.append(self_dlg)
 
-    monkeypatch.setattr(ctrl._visual_pad_picker_cls, "__init__", _spy_init)
+    monkeypatch.setattr(ctrl._gui_dialogs_mod.PadPickerDialog, "__init__", _spy_picker_init)
 
-    # 1. Heat Sources -> "Add Selected" opens VisualPadPickerDialog
-    j1_1_desc = next(p for p in ctrl.board_pads if p["name"] == "J1-1" or "J1" in p["name"])
-    u1_1_desc = next(p for p in ctrl.board_pads if "U1-1" in p["name"] or p["pad_key"] != j1_1_desc["pad_key"])
-    monkeypatch.setattr(
-        ctrl._visual_pad_picker_cls,
-        "get_selected_pads",
-        lambda self_dlg: [dict(u1_1_desc)],
-    )
+    dlg = ctrl.open_settings_dialog(parent_window=frame)
+
+    # 1. Select U1.1 on the main 2D board -> Heat Sources "Add Selected" uses it with ZERO popup
+    u1_1_item = ctrl.view_model.find_pad_by_name("U1.1")
+    j1_1_item = ctrl.view_model.find_pad_by_name("J1.1")
+    u1_37_item = ctrl.view_model.find_pad_by_name("U1.37")
+    assert u1_1_item is not None and j1_1_item is not None and u1_37_item is not None
+
+    px, py = frame.board_viewer.canvas.viewport.world_to_screen(u1_1_item.x_mm, u1_1_item.y_mm)
+    frame.board_viewer.canvas._on_left_down(_mouse_ev(px, py))
+    frame.board_viewer.canvas._on_left_up(_mouse_ev(px, py))
+
     dlg._on_power_add_selection(None)
-    assert len(picker_instances) == 1
-    assert picker_instances[-1].viewer is not None
-    assert any(p["pad_key"] == u1_1_desc["pad_key"] for p in dlg.power_pads)
+    assert picker_instances == []
+    assert any(p["pad_key"] == u1_1_item.pad_key for p in dlg.power_pads)
 
-    # 2. Current Heating -> "Pick..." on From & To opens VisualPadPickerDialog
-    monkeypatch.setattr(
-        ctrl._visual_pad_picker_cls,
-        "get_selected_pads",
-        lambda self_dlg: [dict(j1_1_desc)],
-    )
-    dlg._on_flow_pick_pads("from")
-    assert len(picker_instances) == 2
-    assert picker_instances[-1].viewer is not None
+    # 2. Direct "-> Heat Sources" button on main frame pushes newly selected U1.37 to open SettingsDialog
+    px37, py37 = frame.board_viewer.canvas.viewport.world_to_screen(u1_37_item.x_mm, u1_37_item.y_mm)
+    frame.board_viewer.canvas._on_left_down(_mouse_ev(px37, py37))
+    frame.board_viewer.canvas._on_left_up(_mouse_ev(px37, py37))
+    frame._on_send_to_heat_sources(None)
+    assert picker_instances == []
+    assert any(p["pad_key"] == u1_37_item.pad_key for p in dlg.power_pads)
 
+    # 3. Current Heating -> "Add Selected" on From uses main-board selection with ZERO popup
+    px_j1, py_j1 = frame.board_viewer.canvas.viewport.world_to_screen(j1_1_item.x_mm, j1_1_item.y_mm)
+    frame.board_viewer.canvas._on_left_down(_mouse_ev(px_j1, py_j1))
+    frame.board_viewer.canvas._on_left_up(_mouse_ev(px_j1, py_j1))
+    dlg._on_flow_add_selection("from")
+    assert picker_instances == []
+    assert len(dlg.current_flows) == 1
+    assert dlg.current_flows[0]["from_pads"][0]["pad_key"] == j1_1_item.pad_key
+
+    # 4. Current Heating -> "Pick..." on To opens upstream's compact list-only PadPickerDialog (no 2D viewer)
+    u1_1_desc = next(p for p in ctrl.board_pads if p["pad_key"] == u1_1_item.pad_key)
     monkeypatch.setattr(
-        ctrl._visual_pad_picker_cls,
+        ctrl._gui_dialogs_mod.PadPickerDialog,
         "get_selected_pads",
         lambda self_dlg: [dict(u1_1_desc)],
     )
     dlg._on_flow_pick_pads("to")
-    assert len(picker_instances) == 3
-    assert len(dlg.current_flows) == 1
-    assert dlg.current_flows[0]["from_pads"][0]["pad_key"] == j1_1_desc["pad_key"]
-    assert dlg.current_flows[0]["to_pads"][0]["pad_key"] == u1_1_desc["pad_key"]
+    assert len(picker_instances) == 1
+    assert not hasattr(picker_instances[0], "viewer")
+    assert dlg.current_flows[0]["to_pads"][0]["pad_key"] == u1_1_item.pad_key
+
     dlg.close_callback()
+    frame._on_close(None)
+
+
+def test_heatsink_side_ui_sync_preview_run_and_cli(
+    fake_wx: _FakeWx, gui_board_xml: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    ctrl = gui.StandaloneThermalController(wx_module=fake_wx)
+    summary = ctrl.load_file(gui_board_xml)
+    assert summary["heatsink_side"] == "bottom"
+    assert ctrl.heatsink_side == "bottom"
+    assert getattr(ctrl.view_model, "heatsink_side", "bottom") == "bottom"
+
+    FrameCls = gui.create_main_frame_class(fake_wx)
+    frame = FrameCls(ctrl)
+    assert frame.heatsink_side_choice.GetSelection() == 0
+    assert frame.board_viewer.lbl_heatsink_legend.GetLabel() == "Heatsink (Bottom)"
+
+    # Switch Heatsink Side to Top (F.Cu) in main frame
+    frame.heatsink_side_choice.SetSelection(1)
+    frame._on_heatsink_side_changed(None)
+    assert ctrl.heatsink_side == "top"
+    assert ctrl.board.heatsink_side == "top"
+    assert ctrl.view_model.heatsink_side == "top"
+    assert frame.board_viewer.lbl_heatsink_legend.GetLabel() == "Heatsink (Top)"
+    assert "Top (F.Cu)" in frame.lbl_heatsink_hint.GetLabel()
+
+    # HeatsinkRegionsDialog syncs heatsink side
+    HsDialog = gui.create_heatsink_regions_dialog_class(fake_wx)
+    hs_dlg = HsDialog(
+        frame,
+        initial_regions=[],
+        board_bbox_mm=(0.0, -30.0, 40.0, 30.0),
+        initial_heatsink_side="top",
+    )
+    assert hs_dlg.get_heatsink_side() == "top"
+    hs_dlg.heatsink_side_choice.SetSelection(0)
+    assert hs_dlg.get_heatsink_side() == "bottom"
+    hs_dlg.Destroy()
+
+    # Verify SettingsDialog preview_callback, preflight_callback, and run_callback receive heatsink_side="top"
+    ctrl.set_selected_pad_keys([ctrl.board_pads[0]["pad_key"]])
+    dlg = ctrl.open_settings_dialog(parent_window=frame)
+    out_dir = tmp_path / "hs_top_out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dlg.output_dir_input.SetValue(str(out_dir))
+    values = dlg.get_values()
+    assert values is not None
+
+    preview_calls = []
+    monkeypatch.setattr(
+        ctrl.plugin,
+        "generate_preview",
+        lambda settings, layers: preview_calls.append(dict(settings)) or "preview.png",
+    )
+    dlg.preview_callback(values, ctrl.layer_names)
+    assert len(preview_calls) == 1
+    assert preview_calls[0]["heatsink_side"] == "top"
+
+    run_calls = []
+    monkeypatch.setattr(
+        ctrl.plugin,
+        "_run_simulation",
+        lambda board, copper_ids, layer_names, bbox, pads_list, settings, stack_info, pad_names, **kw: run_calls.append(
+            (getattr(board, "heatsink_side", None), dict(settings))
+        ),
+    )
+    dlg.run_callback(values)
+    assert len(run_calls) == 1
+    assert run_calls[0][0] == "top"
+    assert run_calls[0][1]["heatsink_side"] == "top"
+
+    dlg.close_callback()
+    frame._on_close(None)
+
+    # Verify gui.main supports --heatsink-side top
+    launched = []
+    monkeypatch.setattr(
+        gui,
+        "launch_gui",
+        lambda **kw: launched.append(kw) or 0,
+    )
+    rc = gui.main(["--heatsink-side", "top", str(gui_board_xml)])
+    assert rc == 0
+    assert launched[0]["heatsink_side"] == "top"
+    assert launched[0]["board_path"] == str(gui_board_xml)
 
 
 def test_heatsink_regions_dialog_mixed_rect_and_polygon(

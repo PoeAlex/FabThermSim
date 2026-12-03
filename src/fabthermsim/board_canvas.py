@@ -1333,14 +1333,16 @@ def create_board_canvas_panel_class(wx: Any) -> type:
                                 float(r.get("height_mm", 0.0)),
                             )
                         )
+                hs_side = str(getattr(vm, "heatsink_side", "bottom") or "bottom").strip().lower()
                 hs_sig = (
                     vm.heatsink_version,
                     len(vm.heatsink_regions),
+                    hs_side,
                     tuple(hs_entries),
                 )
                 board_ver = (id(vm), vm.board_version)
             else:
-                hs_sig = (0, 0, ())
+                hs_sig = (0, 0, "bottom", ())
                 board_ver = (0, 0)
             return (
                 int(cw),
@@ -1968,13 +1970,22 @@ def create_board_canvas_panel_class(wx: Any) -> type:
             vm: BoardViewModel,
             vis_bounds: Tuple[float, float, float, float],
         ) -> None:
-            """Draw native ``Eco1`` and custom user heatsink boundary rectangles."""
+            """Draw native ``Eco1`` and custom user heatsink boundary shapes."""
             scale = self.viewport.scale_px_per_mm
             cx_mm = self.viewport.center_x_mm
             cy_mm = self.viewport.center_y_mm
             half_w = 0.5 * float(self.viewport.canvas_w)
             half_h = 0.5 * float(self.viewport.canvas_h)
             vx0, vy0, vx1, vy1 = vis_bounds
+
+            hs_side = str(getattr(vm, "heatsink_side", "bottom") or "bottom").strip().lower()
+            is_top = hs_side == "top"
+            side_tag = "Top" if is_top else "Bottom"
+            eco_stroke = (251, 146, 60, 220) if is_top else (45, 212, 191, 220)
+            eco_fill = (249, 115, 22, 55) if is_top else (20, 184, 166, 55)
+            hs_stroke = (251, 146, 60, 245) if is_top else (52, 211, 153, 245)
+            hs_fill = (249, 115, 22, 78) if is_top else (16, 185, 129, 78)
+            lbl_col = (254, 215, 170, 245) if is_top else (167, 243, 208, 240)
 
             for eco in vm.native_eco1_rects:
                 eb0, eb1, eb2, eb3 = eco.bbox_mm
@@ -1987,8 +1998,8 @@ def create_board_canvas_panel_class(wx: Any) -> type:
                     )
                     painter.draw_polygon_with_holes(
                         pts_px,
-                        stroke=(45, 212, 191, 220),
-                        fill=(20, 184, 166, 55),
+                        stroke=eco_stroke,
+                        fill=eco_fill,
                         width=1.5,
                         dashed=True,
                     )
@@ -2007,18 +2018,18 @@ def create_board_canvas_panel_class(wx: Any) -> type:
                     )
                     painter.draw_polygon_with_holes(
                         pts_px,
-                        stroke=(52, 211, 153, 245),
-                        fill=(16, 185, 129, 78),
+                        stroke=hs_stroke,
+                        fill=hs_fill,
                         width=1.5,
                         dashed=True,
                     )
                     lx = pts_px[0][0] + 4.0
                     ly = pts_px[0][1] + 3.0
                     painter.draw_text(
-                        f"HS #{idx + 1}",
+                        f"HS #{idx + 1} ({side_tag})",
                         lx,
                         ly,
-                        colour=(167, 243, 208, 240),
+                        colour=lbl_col,
                         point_size=8,
                         bold=True,
                     )
@@ -2036,16 +2047,16 @@ def create_board_canvas_panel_class(wx: Any) -> type:
                 y1 = (y_mm + h_mm - cy_mm) * scale + half_h
                 painter.draw_rect(
                     x0, y0, x1 - x0, y1 - y0,
-                    stroke=(52, 211, 153, 245),
-                    fill=(16, 185, 129, 78),
+                    stroke=hs_stroke,
+                    fill=hs_fill,
                     width=1.5,
                     dashed=True,
                 )
                 painter.draw_text(
-                    f"HS #{idx + 1}",
+                    f"HS #{idx + 1} ({side_tag})",
                     x0 + 4.0,
                     y0 + 3.0,
-                    colour=(167, 243, 208, 240),
+                    colour=lbl_col,
                     point_size=8,
                     bold=True,
                 )
@@ -2356,6 +2367,9 @@ def create_board_viewer_widget_class(wx: Any) -> type:
                 chk.SetValue(True)
                 chk.Bind(wx.EVT_CHECKBOX, self._on_visibility_changed)
                 row3.Add(chk, 0, wx.RIGHT, 8)
+            row3.AddStretchSpacer()
+            self.lbl_heatsink_legend = wx.StaticText(self, label="Heatsink (Bottom)")
+            row3.Add(self.lbl_heatsink_legend, 0, wx.ALIGN_CENTER_VERTICAL)
             root.Add(row3, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 4)
 
             # 2D Canvas
@@ -2421,6 +2435,29 @@ def create_board_viewer_widget_class(wx: Any) -> type:
             finally:
                 self._syncing_controls = False
 
+        def _sync_heatsink_legend(self) -> None:
+            vm = self.view_model
+            side = str(getattr(vm, "heatsink_side", "bottom") or "bottom").strip().lower()
+            label = "Heatsink (Top)" if side == "top" else "Heatsink (Bottom)"
+            if hasattr(self, "lbl_heatsink_legend"):
+                self.lbl_heatsink_legend.SetLabel(label)
+            if hasattr(self, "chk_heatsink") and hasattr(self.chk_heatsink, "SetLabel"):
+                self.chk_heatsink.SetLabel(label)
+
+        def update_heatsink_side(self, side: Optional[str] = None) -> None:
+            """Update the displayed heatsink side badge and repaint the canvas."""
+            vm = self.view_model
+            if vm is not None and side is not None:
+                norm = str(side or "bottom").strip().lower()
+                if hasattr(vm, "update_heatsink_side"):
+                    vm.update_heatsink_side(norm)
+                else:
+                    vm.heatsink_side = norm
+                    vm.heatsink_version += 1
+            self._sync_heatsink_legend()
+            self.canvas._invalidate_base_cache()
+            self.canvas._safe_refresh()
+
         def set_view_model(
             self,
             view_model: Optional[BoardViewModel],
@@ -2433,6 +2470,7 @@ def create_board_viewer_widget_class(wx: Any) -> type:
             )
             self._rebuild_net_choices()
             self._sync_layer_checkbox_enablement()
+            self._sync_heatsink_legend()
             self._apply_visibility_from_checkboxes(repaint=False)
             self.canvas._safe_refresh()
 

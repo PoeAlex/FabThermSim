@@ -996,3 +996,180 @@ def test_native_ipc2581_eco1_polygon_rasterized_exactly():
     assert bool(state.heatsink_mask[int((27.25 - 10.0) / 0.5), int((17.25 - 10.0) / 0.5)]) is True
     assert bool(state.heatsink_mask[int((27.25 - 10.0) / 0.5), int((27.25 - 10.0) / 0.5)]) is False
 
+
+def _make_symmetric_2l_doc(*, pad_layer: str) -> IPC2581Document:
+    """Create a symmetric 2-layer 24x24 mm IPC-2581 board with one SMD pad on ``pad_layer``."""
+    return IPC2581Document(
+        step_name="SYM_2L",
+        source_path=None,
+        layers={
+            "F.Cu": IPC2581LayerDef(name="F.Cu", layer_function="CONDUCTOR", side="TOP", polarity="POSITIVE"),
+            "B.Cu": IPC2581LayerDef(name="B.Cu", layer_function="CONDUCTOR", side="BOTTOM", polarity="POSITIVE"),
+        },
+        stackup=IPC2581Stackup(
+            name="Stack2L",
+            board_thickness_mm=1.0,
+            overall_thickness_mm=1.0,
+            copper_layers=(
+                IPC2581CopperLayer(order=0, name="F.Cu", thickness_mm=0.035, side="TOP", polarity="POSITIVE"),
+                IPC2581CopperLayer(order=1, name="B.Cu", thickness_mm=0.035, side="BOTTOM", polarity="POSITIVE"),
+            ),
+            dielectric_layers=(
+                IPC2581DielectricLayer(order=0, name="DIEL", layer_type="core", thickness_mm=0.93, sequence=1),
+            ),
+            dielectric_gaps_mm=(0.93,),
+        ),
+        board_outline=Polygon2D(
+            points=(Point2D(0.0, -24.0), Point2D(24.0, -24.0), Point2D(24.0, 0.0), Point2D(0.0, 0.0))
+        ),
+        board_bbox=BoundingBox(0.0, -24.0, 24.0, 0.0),
+        components={
+            "U1": IPC2581Component(
+                refdes="U1",
+                value="MOSFET",
+                package_ref="SO8",
+                layer_ref=pad_layer,
+                x_mm=12.0,
+                y_mm=-12.0,
+                mirror=(pad_layer == "B.Cu"),
+            )
+        },
+        pads=(
+            IPC2581Pad(
+                component_ref="U1",
+                pin="1",
+                net_name="HEAT",
+                layer_refs=(pad_layer,),
+                x_mm=12.0,
+                y_mm=-12.0,
+                shape="RECT",
+                width_mm=4.0,
+                height_mm=4.0,
+                plating_status="NONE",
+                usage="TOEPRINT",
+            ),
+        ),
+        traces=(),
+        arcs=(),
+        vias=(),
+        zones=(),
+        nets={"HEAT": IPC2581Net(name="HEAT", net_code=1)},
+    )
+
+
+def test_board_heatsink_side_attribute_and_validation():
+    """Verify IPC2581Board.heatsink_side defaults, constructor, setter, and validation."""
+    doc = _make_symmetric_2l_doc(pad_layer="F.Cu")
+    board_default = adapt_document_to_board(doc)
+    assert board_default.heatsink_side == "bottom"
+
+    board_top = adapt_document_to_board(doc, heatsink_side="TOP")
+    assert board_top.heatsink_side == "top"
+
+    board_default.heatsink_side = "top"
+    assert board_default.heatsink_side == "top"
+
+    with pytest.raises(ValueError):
+        adapt_document_to_board(doc, heatsink_side="left")
+    with pytest.raises(ValueError):
+        board_default.heatsink_side = "sideways"
+
+
+@pytest.mark.parametrize("compute_engine", ["fast_native", "legacy"])
+@pytest.mark.parametrize("pad_sink_mode", ["fixed", "heatsink"])
+@pytest.mark.parametrize("steady_state", [True, False])
+def test_top_heatsink_exact_z_mirror_symmetry(
+    compute_engine: str,
+    pad_sink_mode: str,
+    steady_state: bool,
+):
+    """Verify exact (<1e-4 C) Z-mirror physics parity for heatsink_side='top' vs 'bottom'."""
+    l_poly = {
+        "kind": "polygon",
+        "points_mm": [
+            [4.0, 4.0],
+            [20.0, 4.0],
+            [20.0, 14.0],
+            [14.0, 14.0],
+            [14.0, 20.0],
+            [4.0, 20.0],
+        ],
+    }
+    board_top_src = adapt_document_to_board(
+        _make_symmetric_2l_doc(pad_layer="F.Cu"),
+        heatsink_regions=[l_poly],
+        heatsink_side="bottom",
+    )
+    board_bot_src = adapt_document_to_board(
+        _make_symmetric_2l_doc(pad_layer="B.Cu"),
+        heatsink_regions=[l_poly],
+        heatsink_side="top",
+    )
+
+    hapi = get_headless_api()
+    common_cfg = {
+        "power_pads": [{"name": "U1.1", "power": 2.0}],
+        "steady_state": steady_state,
+        "time": 5.0,
+        "amb": 25.0,
+        "res": 1.0,
+        "use_heatsink": True,
+        "pad_sink_mode": pad_sink_mode,
+        "pad_sink_temp_use_ambient": False,
+        "pad_sink_temp_c": 30.0,
+        "heatsink_rth_kw": 3.0,
+        "heatsink_mass_g": 20.0,
+        "pad_k": 3.0,
+        "pad_th": 1.0,
+        "pad_contact_factor": 0.4,
+        "compute_engine": compute_engine,
+    }
+
+    res_bot_hs = hapi.run_headless_simulation(
+        board_top_src,
+        {**common_cfg, "h_conv": 10.0, "h_conv_bottom": 5.0, "heatsink_side": "bottom"},
+        generate_plots=False,
+        generate_html=False,
+    )
+    res_top_hs = hapi.run_headless_simulation(
+        board_bot_src,
+        {**common_cfg, "h_conv": 5.0, "h_conv_bottom": 10.0, "heatsink_side": "top"},
+        generate_plots=False,
+        generate_html=False,
+    )
+
+    assert res_bot_hs["status"] == "ok"
+    assert res_top_hs["status"] == "ok"
+    assert res_bot_hs["heatsink_side"] == "bottom"
+    assert res_top_hs["heatsink_side"] == "top"
+    assert res_top_hs["heatsink"]["side"] == "top"
+
+    layers_1 = res_bot_hs["temperatures"]["layers"]
+    layers_2 = res_top_hs["temperatures"]["layers"]
+    assert [l["name"] for l in layers_1] == ["F.Cu", "B.Cu"]
+    assert [l["name"] for l in layers_2] == ["F.Cu", "B.Cu"]
+
+    # Case 2 F.Cu (top, cooled by top heatsink) == Case 1 B.Cu (bottom, cooled by bottom heatsink)
+    assert layers_2[0]["max_c"] == pytest.approx(layers_1[1]["max_c"], abs=1e-4)
+    assert layers_2[0]["mean_c"] == pytest.approx(layers_1[1]["mean_c"], abs=1e-4)
+    assert layers_2[0]["min_c"] == pytest.approx(layers_1[1]["min_c"], abs=1e-4)
+
+    # Case 2 B.Cu (bottom, heated pad) == Case 1 F.Cu (top, heated pad)
+    assert layers_2[1]["max_c"] == pytest.approx(layers_1[0]["max_c"], abs=1e-4)
+    assert layers_2[1]["mean_c"] == pytest.approx(layers_1[0]["mean_c"], abs=1e-4)
+    assert layers_2[1]["min_c"] == pytest.approx(layers_1[0]["min_c"], abs=1e-4)
+
+    # Pad R_th / Z_th metrics (including R_th,Top->Bot and R_th,TIM split) match
+    rth_1 = res_bot_hs["pad_rth"][0]
+    rth_2 = res_top_hs["pad_rth"][0]
+    assert rth_2["t_avg_c"] == pytest.approx(rth_1["t_avg_c"], abs=1e-4)
+    assert rth_2["t_max_c"] == pytest.approx(rth_1["t_max_c"], abs=1e-4)
+    assert rth_2["rth_top_to_bottom_k_w"] == pytest.approx(rth_1["rth_top_to_bottom_k_w"], abs=1e-4)
+    assert rth_2["rth_tim_k_w"] == pytest.approx(rth_1["rth_tim_k_w"], abs=1e-4)
+
+    if pad_sink_mode == "heatsink":
+        assert res_top_hs["heatsink"]["temp_c"] == pytest.approx(
+            res_bot_hs["heatsink"]["temp_c"], abs=1e-4
+        )
+
+

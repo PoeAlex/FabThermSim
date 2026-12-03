@@ -30,7 +30,7 @@ def _load_packager_module():
 def test_read_project_and_upstream_versions() -> None:
     mod = _load_packager_module()
     version = mod.read_project_version(REPO_ROOT / "pyproject.toml")
-    assert version == "0.1.0"
+    assert version == "0.1.1"
     upstream_ver = mod.read_upstream_version(REPO_ROOT / "upstream" / "KiCad_Thermal_Sim")
     assert upstream_ver != "unknown"
     assert "." in upstream_ver
@@ -65,7 +65,7 @@ def test_build_release_zip_minimal_runtime_layout_and_checksum(tmp_path: Path) -
             "README.md",
             "LICENSE",
             "requirements.txt",
-            "fabthermsim.py",
+            "FabThermSim.py",
             "fabthermsim/__init__.py",
             "fabthermsim/__main__.py",
             "fabthermsim/api.py",
@@ -150,8 +150,9 @@ def test_build_release_zip_minimal_runtime_layout_and_checksum(tmp_path: Path) -
 
         # End-user README must not contain developer/git instructions
         readme_text = zf.read(f"{top}/README.md").decode("utf-8")
-        assert "python3 fabthermsim.py gui" in readme_text
-        assert "python3 fabthermsim.py inspect" in readme_text
+        assert "FabThermSim.py" in readme_text
+        assert "python3 FabThermSim.py inspect" in readme_text
+        assert "--heatsink-side" in readme_text
         assert "pip install -r requirements.txt" in readme_text
         for dev_term in ("git clone", "sync_upstream", "pytest", "submodule"):
             assert dev_term not in readme_text.lower()
@@ -174,7 +175,7 @@ def test_extracted_release_zip_runs_without_pythonpath_or_pcbnew(tmp_path: Path)
         zf.extractall(extract_dir)
 
     release_root = extract_dir / f"FabThermSim-v{summary['version']}"
-    launcher = release_root / "fabthermsim.py"
+    launcher = release_root / "FabThermSim.py"
     assert launcher.is_file()
 
     board_xml = tmp_path / "sample_board.xml"
@@ -267,7 +268,7 @@ def test_build_release_zip_synthetic_tree_without_git_or_native_bin(tmp_path: Pa
 
     with zipfile.ZipFile(summary["zip_path"], "r") as zf:
         names = set(zf.namelist())
-        assert "FabThermSim-v9.9.9/fabthermsim.py" in names
+        assert "FabThermSim-v9.9.9/FabThermSim.py" in names
         assert "FabThermSim-v9.9.9/requirements.txt" in names
         assert "FabThermSim-v9.9.9/fabthermsim/__init__.py" in names
         assert "FabThermSim-v9.9.9/engine/KiCad_Thermal_Sim/headless_api.py" in names
@@ -283,3 +284,74 @@ def test_build_release_zip_synthetic_tree_without_git_or_native_bin(tmp_path: Pa
         assert "FabThermSim-v9.9.9/engine/KiCad_Thermal_Sim/tests/unit/test_foo.py" not in names
         assert "FabThermSim-v9.9.9/engine/KiCad_Thermal_Sim/docs/guide.md" not in names
         assert "FabThermSim-v9.9.9/fabthermsim/__pycache__/junk.pyc" not in names
+
+
+def test_fabthermsim_launcher_direct_gui_and_cli_dispatch(
+    tmp_path: Path, monkeypatch
+) -> None:
+    mod = _load_packager_module()
+    dist_dir = tmp_path / "dist"
+    extract_dir = tmp_path / "extracted"
+    summary = mod.build_release_zip(repo_root=REPO_ROOT, output_dir=dist_dir)
+
+    with zipfile.ZipFile(summary["zip_path"], "r") as zf:
+        zf.extractall(extract_dir)
+
+    release_root = extract_dir / f"FabThermSim-v{summary['version']}"
+    launcher_path = release_root / "FabThermSim.py"
+    assert launcher_path.is_file()
+
+    # Run --help via subprocess with no PYTHONPATH
+    clean_env = dict(os.environ)
+    clean_env.pop("PYTHONPATH", None)
+    help_proc = subprocess.run(
+        [sys.executable, str(launcher_path), "--help"],
+        cwd=str(tmp_path),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert help_proc.returncode == 0
+    assert "inspect" in help_proc.stdout
+
+    # Load launcher module and test 0-arg, 1-file-arg, and CLI subcommand dispatch
+    spec = importlib.util.spec_from_file_location("fabthermsim_launcher", launcher_path)
+    assert spec is not None and spec.loader is not None
+    launcher = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(launcher)
+
+    gui_calls = []
+    cli_calls = []
+
+    import fabthermsim.gui as gui_mod
+    import fabthermsim.cli as cli_mod
+
+    monkeypatch.setattr(gui_mod, "main", lambda argv=None: (gui_calls.append(list(argv or [])), 0)[1])
+    monkeypatch.setattr(cli_mod, "main", lambda argv=None: (cli_calls.append(list(argv or [])), 0)[1])
+
+    assert launcher.main([]) == 0
+    assert gui_calls == [[]]
+    assert cli_calls == []
+
+    assert launcher.main(["path/to/board.xml"]) == 0
+    assert gui_calls == [[], ["path/to/board.xml"]]
+    assert cli_calls == []
+
+    assert launcher.main(["inspect", "path/to/board.xml"]) == 0
+    assert launcher.main(["--help"]) == 0
+    assert launcher.main(["gui", "path/to/board.xml"]) == 0
+    assert cli_calls == [
+        ["inspect", "path/to/board.xml"],
+        ["--help"],
+        ["gui", "path/to/board.xml"],
+    ]
+
+    # Missing wxPython prints install hint and pauses when on Windows interactive console
+    monkeypatch.setattr(gui_mod, "main", lambda argv=None: 1)
+    monkeypatch.setattr(launcher.os, "name", "nt")
+    monkeypatch.setattr(launcher.sys, "stdin", type("FakeTTY", (), {"isatty": lambda self: True})())
+    prompted = []
+    monkeypatch.setattr("builtins.input", lambda msg="": prompted.append(msg) or "")
+    assert launcher.main([]) == 1
+    assert prompted == ["Press Enter to exit..."]

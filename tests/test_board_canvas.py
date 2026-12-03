@@ -1186,3 +1186,33 @@ def test_base_bitmap_cache_reuse_during_polygon_heatsink_drawing(sample_view_mod
     assert canvas.base_render_count == 2
     assert len(vm.heatsink_regions) == 2
     assert vm.heatsink_regions[-1]["kind"] == "polygon"
+
+
+def test_board_viewer_heatsink_side_legend_and_cache_invalidation(sample_view_model):
+    vm, _ = sample_view_model
+
+    class _CachedMockWx(_MockWx):
+        Bitmap = _MockBitmap
+        MemoryDC = _MockMemoryDC
+        NullBitmap = "NULL_BITMAP"
+        Timer = _MockTimer
+        EVT_TIMER = "EVT_TIMER"
+
+    ViewerCls = board_canvas.create_board_viewer_widget_class(_CachedMockWx)
+    viewer = ViewerCls(None, view_model=vm)
+    assert viewer.lbl_heatsink_legend.GetLabel() == "Heatsink (Bottom)"
+
+    dc1 = _RecordingDC()
+    viewer.canvas.render_to_dc(dc1, 800, 600)
+    assert viewer.canvas.base_render_count == 1
+    calls1 = viewer.canvas._base_bitmap.gc_calls + viewer.canvas._base_bitmap.dc_calls
+    assert any(c[0] == "DrawText" and "HS #1 (Bottom)" in c[1] for c in calls1)
+
+    # Switching heatsink_side updates legend and invalidates base cache
+    viewer.update_heatsink_side("top")
+    assert viewer.lbl_heatsink_legend.GetLabel() == "Heatsink (Top)"
+    dc2 = _RecordingDC()
+    viewer.canvas.render_to_dc(dc2, 800, 600)
+    assert viewer.canvas.base_render_count == 2
+    calls2 = viewer.canvas._base_bitmap.gc_calls + viewer.canvas._base_bitmap.dc_calls
+    assert any(c[0] == "DrawText" and "HS #1 (Top)" in c[1] for c in calls2)

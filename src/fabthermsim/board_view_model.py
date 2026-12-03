@@ -1124,6 +1124,20 @@ def _normalize_heatsink_rect_dict(region: Any) -> Optional[Dict[str, float]]:
     }
 
 
+def _normalize_heatsink_side(value: Optional[str] = None) -> str:
+    """Validate and normalize heatsink mounting side (``'bottom'`` or ``'top'``)."""
+    if value is None:
+        return "bottom"
+    if not isinstance(value, str):
+        raise ValueError(f"Unsupported heatsink_side {value!r}; expected 'bottom' or 'top'.")
+    side = value.strip().lower()
+    if not side:
+        return "bottom"
+    if side not in ("bottom", "top"):
+        raise ValueError(f"Unsupported heatsink_side {value!r}; expected 'bottom' or 'top'.")
+    return side
+
+
 def _normalize_heatsink_region_dict(region: Any) -> Optional[Dict[str, Any]]:
     """Normalize a heatsink rectangle or polygon into its canonical dict representation."""
     if isinstance(region, dict):
@@ -1261,6 +1275,7 @@ class BoardViewModel:
     board_outline_holes_mm: Tuple[Tuple[Tuple[float, float], ...], ...] = ()
     board_version: int = 0
     heatsink_version: int = 0
+    heatsink_side: str = "bottom"
     _pad_by_key: Dict[str, PadHitItem] = field(default_factory=dict, init=False, repr=False)
     _pad_by_name: Dict[str, PadHitItem] = field(default_factory=dict, init=False, repr=False)
     _grid_cell_size_mm: float = field(default=2.0, init=False, repr=False)
@@ -1269,6 +1284,7 @@ class BoardViewModel:
     _indexed_pad_count: int = field(default=-1, init=False, repr=False)
 
     def __post_init__(self) -> None:
+        self.heatsink_side = _normalize_heatsink_side(self.heatsink_side)
         self._rebuild_pad_indices()
 
     def _rebuild_pad_indices(self) -> None:
@@ -1383,6 +1399,14 @@ class BoardViewModel:
         self.heatsink_version += 1
         return self.heatsink_regions
 
+    def update_heatsink_side(self, side: Optional[str]) -> str:
+        """Validate and update ``heatsink_side`` (``'bottom'`` or ``'top'``)."""
+        norm = _normalize_heatsink_side(side)
+        if norm != self.heatsink_side:
+            self.heatsink_side = norm
+            self.heatsink_version += 1
+        return self.heatsink_side
+
     def net_bounds_mm(self, net_name: str) -> Optional[Tuple[float, float, float, float]]:
         """Return ``(x_min, y_min, x_max, y_max)`` covering all copper of ``net_name``."""
         target = str(net_name or "")
@@ -1427,6 +1451,7 @@ class BoardViewModel:
         layer_names: Optional[Sequence[str]] = None,
         board_pads: Optional[Sequence[Dict[str, Any]]] = None,
         heatsink_regions: Optional[Sequence[Any]] = None,
+        heatsink_side: Optional[str] = None,
     ) -> "BoardViewModel":
         """Build a :class:`BoardViewModel` from a duck-typed or native KiCad board.
 
@@ -2098,6 +2123,12 @@ class BoardViewModel:
                 except Exception:
                     continue
 
+        resolved_heatsink_side = (
+            _normalize_heatsink_side(heatsink_side)
+            if heatsink_side is not None
+            else _normalize_heatsink_side(getattr(board, "heatsink_side", "bottom"))
+        )
+
         return cls(
             board_bbox_mm=board_bbox_mm,
             layers=layers,
@@ -2109,6 +2140,7 @@ class BoardViewModel:
             nets=sorted(net_set),
             board_outline_mm=board_outline_mm,
             board_outline_holes_mm=board_outline_holes_mm,
+            heatsink_side=resolved_heatsink_side,
         )
 
 

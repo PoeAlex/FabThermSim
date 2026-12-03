@@ -1240,6 +1240,20 @@ def _normalize_heatsink_polygon_points_mm(
     return tuple(pts)
 
 
+def _normalize_heatsink_side(value: Optional[str] = None) -> str:
+    """Validate and normalize heatsink mounting side (``'bottom'`` or ``'top'``)."""
+    if value is None:
+        return "bottom"
+    if not isinstance(value, str):
+        raise ValueError(f"Unsupported heatsink_side {value!r}; expected 'bottom' or 'top'.")
+    side = value.strip().lower()
+    if not side:
+        return "bottom"
+    if side not in ("bottom", "top"):
+        raise ValueError(f"Unsupported heatsink_side {value!r}; expected 'bottom' or 'top'.")
+    return side
+
+
 class IPC2581Board:
     """Duck-typed KiCad ``BOARD`` backed by an ``IPC2581Document``.
 
@@ -1255,6 +1269,9 @@ class IPC2581Board:
     stackup_override : dict, optional
         Optional overrides for ``board_thickness_mm``, ``copper_thickness_mm``,
         or ``dielectric_gaps_mm``.
+    heatsink_side : str, optional
+        Board side where external heatsinks / thermal pads attach:
+        ``"bottom"`` (default, ``B.Cu``) or ``"top"`` (``F.Cu``).
     """
 
     def __init__(
@@ -1264,11 +1281,13 @@ class IPC2581Board:
             Sequence[Union[Dict[str, Any], Tuple[float, float, float, float], Sequence[Sequence[float]]]]
         ] = None,
         stackup_override: Optional[Dict[str, Any]] = None,
+        heatsink_side: str = "bottom",
     ) -> None:
         pcb = _active_pcbnew()
         layer_pcb = pcbnew_shim.ensure_pcbnew_shim()
         self.document = document
         self._filename = str(document.source_path or "")
+        self._heatsink_side = _normalize_heatsink_side(heatsink_side)
 
         # 1. Copper layer IDs & name maps (use active pcbnew layer constants so
         # real KiCad 10 B_Cu=2 / In1_Cu=4 match upstream stackup/geometry modules)
@@ -1802,6 +1821,15 @@ class IPC2581Board:
         """Return all graphic drawings on the board."""
         return self._drawings
 
+    @property
+    def heatsink_side(self) -> str:
+        """Heatsink mounting side: ``'bottom'`` (``B.Cu``) or ``'top'`` (``F.Cu``)."""
+        return self._heatsink_side
+
+    @heatsink_side.setter
+    def heatsink_side(self, value: Optional[str]) -> None:
+        self._heatsink_side = _normalize_heatsink_side(value)
+
 
 def adapt_document_to_board(
     document: IPC2581Document,
@@ -1809,6 +1837,7 @@ def adapt_document_to_board(
         Sequence[Union[Dict[str, Any], Tuple[float, float, float, float], Sequence[Sequence[float]]]]
     ] = None,
     stackup_override: Optional[Dict[str, Any]] = None,
+    heatsink_side: str = "bottom",
 ) -> IPC2581Board:
     """Convert an ``IPC2581Document`` into a duck-typed KiCad ``BOARD``.
 
@@ -1822,6 +1851,8 @@ def adapt_document_to_board(
         in KiCad Y-down board coordinates.
     stackup_override : dict, optional
         Optional stackup thickness overrides.
+    heatsink_side : str, optional
+        Heatsink mounting side (``"bottom"`` or ``"top"``).
 
     Returns
     -------
@@ -1832,6 +1863,7 @@ def adapt_document_to_board(
         document=document,
         heatsink_regions=heatsink_regions,
         stackup_override=stackup_override,
+        heatsink_side=heatsink_side,
     )
 
 

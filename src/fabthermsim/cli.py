@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import inspect
 import json
 import math
 import os
@@ -490,6 +491,7 @@ def _build_job_config(args: argparse.Namespace) -> Dict[str, Any]:
         ("snapshots", "snapshots"),
         ("snap_count", "snap_count"),
         ("use_heatsink", "use_heatsink"),
+        ("heatsink_side", "heatsink_side"),
         ("sink_mode", "pad_sink_mode"),
         ("heatsink_rth", "heatsink_rth_kw"),
         ("heatsink_mass", "heatsink_mass_g"),
@@ -511,6 +513,14 @@ def _build_job_config(args: argparse.Namespace) -> Dict[str, Any]:
 
     if getattr(args, "sink_temp", None) is not None:
         config["pad_sink_temp_use_ambient"] = False
+
+    if "heatsink_side" in config and config["heatsink_side"] is not None:
+        try:
+            config["heatsink_side"] = api.normalize_heatsink_side(config["heatsink_side"])
+        except ValueError as exc:
+            raise _CliUsageError(str(exc)) from exc
+    else:
+        config["heatsink_side"] = "bottom"
 
     limit_board = getattr(args, "limit_board", None)
     limit_heatsink = getattr(args, "limit_heatsink", None)
@@ -565,6 +575,15 @@ def _add_board_override_flags(parser: argparse.ArgumentParser) -> None:
         help=(
             "Define a User.Eco1 heatsink polygon in KiCad Y-down mm "
             "(e.g. '10,10;30,10;30,20;20,20;20,30;10,30'). Can be repeated."
+        ),
+    )
+    parser.add_argument(
+        "--heatsink-side",
+        choices=["bottom", "top"],
+        default=None,
+        help=(
+            "Board side where heatsinks attach: 'bottom' (B.Cu, default) or "
+            "'top' (F.Cu)."
         ),
     )
     parser.add_argument(
@@ -892,13 +911,19 @@ def main(argv: Optional[List[str]] = None) -> int:
 
             heatsink_regions = _parse_heatsink_regions(args)
             stackup_override = _parse_stackup_override(args)
-            return int(
-                gui.launch_gui(
-                    board_path=args.board,
-                    heatsink_regions=heatsink_regions,
-                    stackup_override=stackup_override,
-                )
-            )
+            gui_kwargs: Dict[str, Any] = {
+                "board_path": args.board,
+                "heatsink_regions": heatsink_regions,
+                "stackup_override": stackup_override,
+            }
+            try:
+                if "heatsink_side" in inspect.signature(gui.launch_gui).parameters:
+                    gui_kwargs["heatsink_side"] = api.normalize_heatsink_side(
+                        getattr(args, "heatsink_side", None)
+                    )
+            except (TypeError, ValueError):
+                pass
+            return int(gui.launch_gui(**gui_kwargs))
 
         os.environ.setdefault("THERMALSIM_HEADLESS", "1")
 
@@ -917,11 +942,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         elif args.command == "inspect":
             heatsink_regions = _parse_heatsink_regions(args)
             stackup_override = _parse_stackup_override(args)
+            heatsink_side = api.normalize_heatsink_side(getattr(args, "heatsink_side", None))
             with contextlib.redirect_stdout(sys.stderr):
                 result = api.inspect_board(
                     args.board,
                     heatsink_regions=heatsink_regions,
                     stackup_override=stackup_override,
+                    heatsink_side=heatsink_side,
                 )
         elif args.command == "validate":
             heatsink_regions = _parse_heatsink_regions(args)

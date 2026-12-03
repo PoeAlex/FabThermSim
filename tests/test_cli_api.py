@@ -245,7 +245,7 @@ def pwl_csv(tmp_path: Path) -> Path:
 
 
 def test_package_exports_and_upstream_info():
-    assert fabthermsim.__version__ == "0.1.0"
+    assert fabthermsim.__version__ == "0.1.1"
     info = api.get_upstream_info()
     assert info["plugin_version"] == "0.5.3"
     assert info["pcbnew_shim_active"] is True
@@ -664,3 +664,219 @@ def test_polygon_heatsink_api_normalization_and_cli_simulation(
     assert run_json["heatsink"]["enabled"] is True
     assert run_json["temperatures"]["max_c"] > 25.0
     assert (out_poly / "summary.json").is_file()
+
+
+def test_heatsink_side_api_cli_asymmetric_convection_and_sweep(tmp_path: Path, capsys):
+    """Verify heatsink_side normalization, asymmetric convection, sweep, and CLI --heatsink-side."""
+    assert api.normalize_heatsink_side() == "bottom"
+    assert api.normalize_heatsink_side("bottom") == "bottom"
+    assert api.normalize_heatsink_side(" TOP ") == "top"
+    with pytest.raises(ValueError):
+        api.normalize_heatsink_side("left")
+
+    # Symmetric 2-layer IPC-2581 XML with bottom heat source pad (B.Cu)
+    sym_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<IPC-2581 xmlns="http://webstds.ipc.org/2581" revision="C">
+  <Content roleRef="Owner">
+    <FunctionMode mode="ASSEMBLY"/>
+    <StepRef name="SYM_BOT"/>
+    <DictionaryStandard units="MILLIMETER">
+      <EntryStandard id="PAD_HEAT"><RectCenter width="4.0" height="4.0"/></EntryStandard>
+    </DictionaryStandard>
+  </Content>
+  <Ecad name="Design">
+    <CadHeader units="MILLIMETER"/>
+    <CadData>
+      <Layer name="F.Cu" layerFunction="CONDUCTOR" polarity="POSITIVE" side="TOP"/>
+      <Layer name="DIEL" layerFunction="DIELCORE" polarity="POSITIVE" side="INTERNAL"/>
+      <Layer name="B.Cu" layerFunction="CONDUCTOR" polarity="POSITIVE" side="BOTTOM"/>
+      <Stackup name="Stack2L" overallThickness="1.0">
+        <StackupGroup name="Core" thickness="1.0">
+          <StackupLayer layerOrGroupRef="F.Cu" thickness="0.035" sequence="1"/>
+          <StackupLayer layerOrGroupRef="DIEL" thickness="0.930" sequence="2"/>
+          <StackupLayer layerOrGroupRef="B.Cu" thickness="0.035" sequence="3"/>
+        </StackupGroup>
+      </Stackup>
+      <Step name="SYM_BOT" type="BOARD">
+        <Profile><Contour><Polygon>
+          <PolyBegin x="0.0" y="0.0"/>
+          <PolyStepSegment x="24.0" y="0.0"/>
+          <PolyStepSegment x="24.0" y="24.0"/>
+          <PolyStepSegment x="0.0" y="24.0"/>
+        </Polygon></Contour></Profile>
+        <Component refDes="U1" packageRef="PKG" layerRef="B.Cu" mountType="SMT" mirror="true">
+          <Location x="12.0" y="12.0"/>
+        </Component>
+        <LayerFeature layerRef="B.Cu">
+          <Set net="HEAT" polarity="POSITIVE" padUsage="TOEPRINT">
+            <Pad>
+              <Location x="12.0" y="12.0"/>
+              <StandardPrimitiveRef id="PAD_HEAT"/>
+              <PinRef componentRef="U1" pin="1"/>
+            </Pad>
+          </Set>
+        </LayerFeature>
+      </Step>
+    </CadData>
+  </Ecad>
+</IPC-2581>
+"""
+    bot_board_xml = tmp_path / "sym_bot_pad.xml"
+    bot_board_xml.write_text(sym_xml, encoding="utf-8")
+
+    # load_board preserves heatsink_side="top" and api.validate_job picks it up
+    loaded_top = api.load_board(bot_board_xml, heatsink_side="top")
+    assert loaded_top.heatsink_side == "top"
+    val = api.validate_job(
+        loaded_top,
+        {"power_pads": [{"name": "U1.1", "power": 2.0}], "use_heatsink": True},
+        heatsink_regions=[{"x_mm": 4.0, "y_mm": -20.0, "width_mm": 16.0, "height_mm": 16.0}],
+    )
+    assert val["valid"] is True
+    assert val["normalized_config"]["heatsink_side"] == "top"
+
+    # Asymmetric convection (h_conv=20 top, h_conv_bottom=5 bottom) + bottom pad + top heatsink
+    out_asym = tmp_path / "asym_top"
+    res_asym_top = api.run_simulation(
+        bot_board_xml,
+        {
+            "power_pads": [{"name": "U1.1", "power": 3.0}],
+            "steady_state": True,
+            "amb": 25.0,
+            "h_conv": 20.0,
+            "h_conv_bottom": 5.0,
+            "res": 1.0,
+            "use_heatsink": True,
+            "pad_sink_mode": "fixed",
+            "pad_sink_temp_use_ambient": True,
+            "heatsink_side": "top",
+        },
+        out_dir=out_asym,
+        generate_plots=True,
+        generate_html=True,
+        heatsink_regions=[{"x_mm": 4.0, "y_mm": -20.0, "width_mm": 16.0, "height_mm": 16.0}],
+    )
+    assert res_asym_top["status"] == "ok"
+    assert res_asym_top["heatsink_side"] == "top"
+    assert res_asym_top["heatsink"]["side"] == "top"
+    layers = res_asym_top["temperatures"]["layers"]
+    assert [l["name"] for l in layers] == ["F.Cu", "B.Cu"]
+    # F.Cu (top, with top heatsink) is strongly cooled relative to B.Cu (bottom, heated pad)
+    assert layers[0]["max_c"] < layers[1]["max_c"]
+    assert res_asym_top["pad_rth"][0]["rth_top_to_bottom_k_w"] > 0.0
+    assert res_asym_top["pad_rth"][0]["rth_tim_k_w"] > 0.0
+    assert (out_asym / "thermal_report.html").is_file()
+    assert (out_asym / "summary.json").is_file()
+    saved_summary = json.loads((out_asym / "summary.json").read_text(encoding="utf-8"))
+    assert saved_summary["heatsink_side"] == "top"
+    assert saved_summary["heatsink"]["side"] == "top"
+
+    # Compare vs bottom heatsink with identical bottom pad -> top heatsink cools F.Cu more!
+    res_asym_bot = api.run_simulation(
+        bot_board_xml,
+        {
+            "power_pads": [{"name": "U1.1", "power": 3.0}],
+            "steady_state": True,
+            "amb": 25.0,
+            "h_conv": 20.0,
+            "h_conv_bottom": 5.0,
+            "res": 1.0,
+            "use_heatsink": True,
+            "pad_sink_mode": "fixed",
+            "pad_sink_temp_use_ambient": True,
+            "heatsink_side": "bottom",
+        },
+        heatsink_regions=[{"x_mm": 4.0, "y_mm": -20.0, "width_mm": 16.0, "height_mm": 16.0}],
+        generate_plots=False,
+        generate_html=False,
+    )
+    # With heatsink on bottom directly under the bottom pad, B.Cu is cooler than with heatsink on top
+    assert res_asym_bot["temperatures"]["layers"][1]["max_c"] < layers[1]["max_c"]
+
+    # Parameter sweep preserves heatsink_side="top"
+    sweep_res = api.run_parameter_sweep(
+        bot_board_xml,
+        {
+            "power_pads": [{"name": "U1.1", "power": 2.0}],
+            "steady_state": True,
+            "amb": 25.0,
+            "res": 1.0,
+            "use_heatsink": True,
+            "pad_sink_mode": "heatsink",
+            "heatsink_side": "top",
+        },
+        param="heatsink_rth_kw",
+        values=[1.0, 5.0],
+        heatsink_regions=[{"x_mm": 4.0, "y_mm": -20.0, "width_mm": 16.0, "height_mm": 16.0}],
+    )
+    assert sweep_res["status"] == "ok"
+    assert sweep_res["runs"][0]["max_temp_c"] < sweep_res["runs"][1]["max_temp_c"]
+
+    # CLI validate / run / sweep with --heatsink-side top
+    rc_val = cli.main(
+        [
+            "validate",
+            str(bot_board_xml),
+            "--pad",
+            "U1.1=2W",
+            "--heatsink-rect",
+            "4,-20,16,16",
+            "--heatsink-side",
+            "top",
+        ]
+    )
+    assert rc_val == 0
+    val_json = json.loads(capsys.readouterr().out)
+    assert val_json["normalized_config"]["heatsink_side"] == "top"
+
+    rc_run = cli.main(
+        [
+            "run",
+            str(bot_board_xml),
+            "--pad",
+            "U1.1=2.5W",
+            "--heatsink-rect",
+            "4,-20,16,16",
+            "--heatsink-side",
+            "top",
+            "--sink-mode",
+            "heatsink",
+            "--heatsink-rth",
+            "2.0",
+            "--res",
+            "1.0",
+            "--no-plots",
+            "--no-html",
+        ]
+    )
+    assert rc_run == 0
+    cli_json = json.loads(capsys.readouterr().out)
+    assert cli_json["heatsink_side"] == "top"
+    assert cli_json["heatsink"]["side"] == "top"
+    assert cli_json["temperatures"]["layers"][0]["max_c"] < cli_json["temperatures"]["layers"][1]["max_c"]
+
+    # Invalid --heatsink-side -> exit code 2
+    rc_bad = cli.main(["run", str(bot_board_xml), "--heatsink-side", "middle"])
+    assert rc_bad == 2
+    capsys.readouterr()
+
+    # CLI gui --heatsink-side top dispatches cleanly to gui.launch_gui
+    from fabthermsim import gui as gui_mod
+
+    called: dict = {}
+
+    def _fake_launch_gui(board_path=None, heatsink_regions=None, stackup_override=None, heatsink_side="bottom"):
+        called["board_path"] = board_path
+        called["heatsink_side"] = heatsink_side
+        return 0
+
+    orig_launch = gui_mod.launch_gui
+    gui_mod.launch_gui = _fake_launch_gui
+    try:
+        rc_gui = cli.main(["gui", str(bot_board_xml), "--heatsink-side", "top"])
+        assert rc_gui == 0
+        assert called["heatsink_side"] == "top"
+    finally:
+        gui_mod.launch_gui = orig_launch
+
+

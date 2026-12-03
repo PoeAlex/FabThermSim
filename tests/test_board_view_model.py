@@ -1164,3 +1164,28 @@ def test_heatsink_polygon_draft_helpers_and_exact_hit_testing():
     assert state.hit_test_heatsink(vm, 14.0, -26.0) == 1
     # Inside the empty 4th quadrant of the L's bounding box -> MUST NOT hit!
     assert state.hit_test_heatsink(vm, 25.0, -15.0) is None
+
+
+def test_board_view_model_heatsink_side_and_update():
+    """Verify BoardViewModel.heatsink_side populates from board and updates cleanly."""
+    board, copper_ids, layer_names = _build_custom_hit_test_board()
+    vm_default = BoardViewModel.from_board(board, copper_ids, layer_names)
+    assert vm_default.heatsink_side == "bottom"
+
+    board.heatsink_side = "top"
+    vm_top = BoardViewModel.from_board(board, copper_ids, layer_names)
+    assert vm_top.heatsink_side == "top"
+
+    v0 = vm_default.heatsink_version
+    assert vm_default.update_heatsink_side("TOP") == "top"
+    assert vm_default.heatsink_side == "top"
+    assert vm_default.heatsink_version == v0 + 1
+
+    # No-op update does not fail
+    assert vm_default.update_heatsink_side("top") == "top"
+    assert vm_default.update_heatsink_side("bottom") == "bottom"
+    assert vm_default.heatsink_side == "bottom"
+
+    with pytest.raises(ValueError):
+        vm_default.update_heatsink_side("invalid")
+
