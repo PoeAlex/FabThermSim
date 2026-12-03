@@ -17,9 +17,14 @@ import os
 from pathlib import Path
 import sys
 import traceback
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from . import api, upstream_bridge
+from .board_canvas import (
+    create_board_viewer_widget_class,
+    create_visual_pad_picker_dialog_class,
+)
+from .board_view_model import BoardSelectionState, BoardViewModel
 from .ipc2581 import IPC2581Document, parse_ipc2581
 
 
@@ -42,6 +47,15 @@ def _import_wx(wx_module: Optional[Any] = None) -> Optional[Any]:
         return wx
     except ImportError:
         return None
+
+
+def _format_pad_descriptor_label(desc: Dict[str, Any]) -> str:
+    """Format a pad descriptor as ``name [net]`` without duplicating the net suffix."""
+    nm = str(desc.get("name", ""))
+    net = str(desc.get("net_name", "") or "")
+    if net and f"[{net}]" not in nm:
+        return f"{nm} [{net}]"
+    return nm
 
 
 def _count_eco1_drawings(board: Any, eco1_layer_id: Optional[int]) -> int:
@@ -107,6 +121,17 @@ class StandaloneThermalController:
         self._stackup_parser_mod = upstream_bridge.get_stackup_parser()
         self._sim_core_mod = upstream_bridge.get_simulation_core()
 
+        self._orig_pad_picker_cls = getattr(
+            self._gui_dialogs_mod, "PadPickerDialog", None
+        )
+        self._visual_pad_picker_cls = create_visual_pad_picker_dialog_class(
+            self.wx,
+            view_model_provider=lambda: self.view_model,
+        )
+        # Wire interactive 2D VisualPadPickerDialog in memory without modifying
+        # upstream/KiCad_Thermal_Sim/gui_dialogs.py.
+        self._gui_dialogs_mod.PadPickerDialog = self._visual_pad_picker_cls
+
         self.plugin = self._thermal_plugin_mod.ThermalPlugin()
         self.plugin.defaults()
 
@@ -124,6 +149,8 @@ class StandaloneThermalController:
         self.suggested_res: float = 0.5
         self.board_pads: List[Dict[str, Any]] = []
         self.board_summary: Dict[str, Any] = {}
+        self.view_model: Optional[BoardViewModel] = None
+        self.selection_state: Optional[BoardSelectionState] = None
         self.host_window: Optional[Any] = None
 
     def _clear_plugin_caches(self) -> None:
@@ -222,6 +249,18 @@ class StandaloneThermalController:
             "suggested_res_mm": self.suggested_res,
         }
 
+        self.view_model = BoardViewModel.from_board(
+            board,
+            copper_ids=copper_ids,
+            layer_names=layer_names,
+            board_pads=self.board_pads,
+            heatsink_regions=self.heatsink_regions,
+        )
+        if self.selection_state is None:
+            self.selection_state = BoardSelectionState.from_view_model(self.view_model)
+        else:
+            self.selection_state.sync_with_view_model(self.view_model)
+
     def load_file(
         self,
         board_path: str | Path,
@@ -297,6 +336,29 @@ class StandaloneThermalController:
         self._refresh_board_metadata()
         return dict(self.board_summary)
 
+    def add_heatsink_region(
+        self, region: api.HeatsinkRegionInput
+    ) -> Dict[str, Any]:
+        """Append one custom heatsink rectangle and refresh the loaded board."""
+        norm = api.normalize_heatsink_regions([region])
+        return self.set_heatsink_regions(list(self.heatsink_regions) + norm)
+
+    def get_selected_pad_descriptors(self) -> List[Dict[str, Any]]:
+        """Return upstream-compatible pad descriptors selected on the 2D board."""
+        if self.view_model is None or self.selection_state is None:
+            return []
+        return self.selection_state.get_selected_descriptors(self.view_model)
+
+    def set_selected_pad_keys(self, pad_keys: Sequence[str]) -> List[str]:
+        """Programmatically select pads by ``pad_key`` on the active selection state."""
+        if self.selection_state is None:
+            self.selection_state = (
+                BoardSelectionState.from_view_model(self.view_model)
+                if self.view_model is not None
+                else BoardSelectionState()
+            )
+        return self.selection_state.set_selected_pads(pad_keys)
+
     def _default_output_dir(self) -> str:
         """Compute default output folder adjacent to the loaded board."""
         board_dir = os.path.dirname(self.board_path) if self.board_path else ""
@@ -351,13 +413,19 @@ class StandaloneThermalController:
         bbox = self.bbox
         stack_info = self.stack_info
         pads_list: List[Any] = []
-        pad_names: List[str] = []
+        selected_descs = self.get_selected_pad_descriptors()
+        pad_names: List[str] = [
+            _format_pad_descriptor_label(d) for d in selected_descs
+        ]
+        initial_power_pads: List[Dict[str, Any]] = [dict(d) for d in selected_descs]
         default_output_dir = self._default_output_dir()
 
         defaults = self.plugin._load_settings()
         if not isinstance(defaults, dict):
             defaults = {}
         defaults = dict(defaults)
+        if selected_descs:
+            defaults.pop("power_pads", None)
         if self.heatsink_regions:
             defaults["use_heatsink"] = True
 
@@ -416,7 +484,7 @@ class StandaloneThermalController:
 
         return {
             "parent": parent_window,
-            "selected_count": 0,
+            "selected_count": len(initial_power_pads),
             "suggested_res": self.suggested_res,
             "layer_names": layer_names,
             "preview_callback": self.plugin.generate_preview,
@@ -428,7 +496,7 @@ class StandaloneThermalController:
             "save_settings_callback": self.plugin._save_settings,
             "stackup_details": self.stackup_details,
             "pad_names": pad_names,
-            "initial_power_pads": [],
+            "initial_power_pads": initial_power_pads,
             "default_output_dir": default_output_dir,
             "defaults": defaults,
             "board_name": self.board_summary.get("board_name", "Unsaved board"),
@@ -670,6 +738,7 @@ def create_heatsink_regions_dialog_class(wx: Any) -> type:
 def create_main_frame_class(wx: Any) -> type:
     """Create the ``FabThermSimFrame`` main window class bound to ``wx``."""
     HeatsinkRegionsDialog = create_heatsink_regions_dialog_class(wx)
+    BoardViewerWidget = create_board_viewer_widget_class(wx)
 
     class FabThermSimFrame(wx.Frame):
         """Main standalone desktop window for loading IPC-2581 PCBs and running ThermalSim."""
@@ -682,8 +751,10 @@ def create_main_frame_class(wx: Any) -> type:
             super().__init__(
                 parent,
                 title="FabThermSim - Standalone IPC-2581 Thermal & DC Simulator",
-                size=(760, 560),
+                size=(1160, 720),
             )
+            if hasattr(self, "SetMinSize"):
+                self.SetMinSize((820, 560))
             self.controller = controller
             self._build_menu()
             self._build_ui()
@@ -725,9 +796,11 @@ def create_main_frame_class(wx: Any) -> type:
 
         def _build_ui(self) -> None:
             panel = wx.Panel(self)
-            root = wx.BoxSizer(wx.VERTICAL)
+            split = wx.BoxSizer(wx.HORIZONTAL)
 
-            # File bar
+            # Left pane: file loader, board/stackup summary, and actions
+            left = wx.BoxSizer(wx.VERTICAL)
+
             file_box = wx.StaticBoxSizer(wx.HORIZONTAL, panel, "IPC-2581 Board")
             file_parent = file_box.GetStaticBox()
             self.txt_board_path = wx.TextCtrl(
@@ -737,15 +810,21 @@ def create_main_frame_class(wx: Any) -> type:
             self.btn_open = wx.Button(file_parent, label="Open IPC-2581...")
             self.btn_open.Bind(wx.EVT_BUTTON, self._on_open_file)
             file_box.Add(self.btn_open, 0, wx.ALL, 6)
-            root.Add(file_box, 0, wx.EXPAND | wx.ALL, 10)
+            left.Add(file_box, 0, wx.EXPAND | wx.ALL, 8)
 
-            # Board Summary
             summary_box = wx.StaticBoxSizer(wx.VERTICAL, panel, "Board & Stackup Summary")
             summary_parent = summary_box.GetStaticBox()
             self.lbl_dimensions = wx.StaticText(summary_parent, label="No board loaded.")
             summary_box.Add(self.lbl_dimensions, 0, wx.EXPAND | wx.ALL, 6)
             self.lbl_counts = wx.StaticText(summary_parent, label="")
             summary_box.Add(self.lbl_counts, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
+            self.lbl_selected_pads = wx.StaticText(
+                summary_parent,
+                label="Click or drag-box pads on the 2D board to pre-select heat sources.",
+            )
+            summary_box.Add(
+                self.lbl_selected_pads, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 6
+            )
             self.lbl_heatsink_hint = wx.StaticText(summary_parent, label="")
             summary_box.Add(
                 self.lbl_heatsink_hint, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 6
@@ -753,11 +832,10 @@ def create_main_frame_class(wx: Any) -> type:
 
             te_style = getattr(wx, "TE_MULTILINE", 0) | getattr(wx, "TE_READONLY", 0)
             self.txt_stackup = wx.TextCtrl(summary_parent, value="", style=te_style)
-            self.txt_stackup.SetMinSize((-1, 220))
+            self.txt_stackup.SetMinSize((340, 220))
             summary_box.Add(self.txt_stackup, 1, wx.EXPAND | wx.ALL, 6)
-            root.Add(summary_box, 1, wx.EXPAND | wx.LEFT | wx.RIGHT, 10)
+            left.Add(summary_box, 1, wx.EXPAND | wx.LEFT | wx.RIGHT, 8)
 
-            # Action buttons
             actions = wx.BoxSizer(wx.HORIZONTAL)
             self.btn_heatsink = wx.Button(panel, label="Define Heatsink Region(s)...")
             self.btn_heatsink.Bind(wx.EVT_BUTTON, self._on_define_heatsink)
@@ -769,12 +847,48 @@ def create_main_frame_class(wx: Any) -> type:
             self.btn_close = wx.Button(panel, label="Close")
             self.btn_close.Bind(wx.EVT_BUTTON, self._on_close_menu)
             actions.Add(self.btn_close, 0)
-            root.Add(actions, 0, wx.EXPAND | wx.ALL, 10)
+            left.Add(actions, 0, wx.EXPAND | wx.ALL, 8)
 
-            panel.SetSizer(root)
+            split.Add(left, 2, wx.EXPAND)
 
-        def refresh_summary(self) -> None:
-            """Update all labels and button states from ``self.controller.board_summary``."""
+            # Right pane: Interactive 2D PCB Viewer
+            viewer_box = wx.StaticBoxSizer(wx.VERTICAL, panel, "Interactive 2D PCB Viewer")
+            viewer_parent = viewer_box.GetStaticBox()
+            self.board_viewer = BoardViewerWidget(
+                viewer_parent,
+                view_model=self.controller.view_model,
+                selection_state=self.controller.selection_state,
+                allow_heatsink_draw=True,
+                show_heatsink_controls=True,
+                on_selection_changed=self._on_viewer_selection_changed,
+                on_heatsink_added=self._on_viewer_heatsink_added,
+                on_heatsink_changed=self._on_viewer_heatsink_changed,
+            )
+            viewer_box.Add(self.board_viewer, 1, wx.EXPAND | wx.ALL, 4)
+            split.Add(viewer_box, 3, wx.EXPAND | wx.TOP | wx.BOTTOM | wx.RIGHT, 8)
+
+            panel.SetSizer(split)
+
+        def _update_selected_pads_label(self) -> None:
+            """Refresh the compact summary of pads selected on the 2D board."""
+            descs = self.controller.get_selected_pad_descriptors()
+            if not descs:
+                self.lbl_selected_pads.SetLabel(
+                    "Selected 2D pads: none (click or drag-box pads on the board, "
+                    "or use Pick... inside Settings)."
+                )
+                return
+            preview = ", ".join(
+                _format_pad_descriptor_label(d) for d in descs[:6]
+            )
+            if len(descs) > 6:
+                preview += f", +{len(descs) - 6} more"
+            self.lbl_selected_pads.SetLabel(
+                f"Selected 2D pads ({len(descs)}): {preview}"
+            )
+
+        def refresh_summary(self, fit_board: bool = True) -> None:
+            """Update all labels, 2D viewer, and button states from controller state."""
             summary = self.controller.board_summary
             has_board = bool(summary)
             self.btn_heatsink.Enable(has_board)
@@ -786,8 +900,13 @@ def create_main_frame_class(wx: Any) -> type:
                 self.lbl_counts.SetLabel(
                     "Open an IPC-2581 (.xml, .cvg, .zip) file to inspect stackup, pads, and nets."
                 )
+                self.lbl_selected_pads.SetLabel(
+                    "Click or drag-box pads on the 2D board to pre-select heat sources."
+                )
                 self.lbl_heatsink_hint.SetLabel("")
                 self.txt_stackup.SetValue("")
+                if hasattr(self, "board_viewer"):
+                    self.board_viewer.set_view_model(None, fit=False)
                 return
 
             self.txt_board_path.SetValue(str(summary.get("board_path", "")))
@@ -812,10 +931,11 @@ def create_main_frame_class(wx: Any) -> type:
                 f"({summary.get('native_eco1_count', 0)} native, "
                 f"{summary.get('custom_heatsink_count', 0)} custom)"
             )
+            self._update_selected_pads_label()
             if summary.get("total_eco1_count", 0) == 0:
                 self.lbl_heatsink_hint.SetLabel(
                     "Tip: No User.Eco1 thermal-pad shapes detected in IPC-2581. "
-                    "Click 'Define Heatsink Region(s)...' to add heatsink rectangles if needed."
+                    "Use 'Draw Heatsink' on the 2D board or 'Define Heatsink Region(s)...'."
                 )
             else:
                 self.lbl_heatsink_hint.SetLabel(
@@ -824,6 +944,12 @@ def create_main_frame_class(wx: Any) -> type:
             self.txt_stackup.SetValue(
                 self.controller.stackup_details or "Stackup details unavailable."
             )
+            if hasattr(self, "board_viewer"):
+                self.board_viewer.set_view_model(
+                    self.controller.view_model,
+                    fit=fit_board,
+                    selection_state=self.controller.selection_state,
+                )
             try:
                 self.SetStatusText(
                     f"Loaded {summary.get('board_name', '')} "
@@ -832,6 +958,23 @@ def create_main_frame_class(wx: Any) -> type:
                 )
             except Exception:
                 pass
+
+        def _on_viewer_selection_changed(self, pads: List[Any]) -> None:
+            _ = pads
+            self._update_selected_pads_label()
+
+        def _on_viewer_heatsink_added(self, rect: Dict[str, float]) -> None:
+            if self.controller.board is None:
+                return
+            self.controller.add_heatsink_region(rect)
+            self.refresh_summary(fit_board=False)
+
+        def _on_viewer_heatsink_changed(self, regions: List[Dict[str, float]]) -> None:
+            if self.controller.board is None:
+                return
+            if regions != self.controller.heatsink_regions:
+                self.controller.set_heatsink_regions(regions)
+                self.refresh_summary(fit_board=False)
 
         def load_board_file(self, path: str) -> bool:
             """Load ``path`` via controller, showing a message box on failure."""
@@ -868,8 +1011,9 @@ def create_main_frame_class(wx: Any) -> type:
                 path = dlg.GetPath()
             finally:
                 dlg.Destroy()
-            # Clear previous custom heatsink regions when switching boards
+            # Clear previous custom heatsink regions and selection when switching boards
             self.controller.heatsink_regions = []
+            self.controller.selection_state = None
             self.load_board_file(path)
 
         def _on_define_heatsink(self, event: Any) -> None:
@@ -896,7 +1040,7 @@ def create_main_frame_class(wx: Any) -> type:
             finally:
                 dlg.Destroy()
             self.controller.set_heatsink_regions(regions)
-            self.refresh_summary()
+            self.refresh_summary(fit_board=False)
 
         def _on_open_settings(self, event: Any) -> None:
             _ = event

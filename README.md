@@ -12,7 +12,7 @@
   - Automatic stackup extraction from IPC-2581 (with optional manual override)
   - Heatsink / thermal-pad boundary support (from IPC-2581 layers or explicit CLI/GUI rectangle regions)
   - Interactive HTML report, thermal & current-density plots, `summary.json`, parameter sweeps, and run comparisons
-- **CLI & Standalone Desktop GUI**: Headless JSON CLI (`fabthermsim`) and optional wxPython desktop GUI (`fabthermsim-gui`).
+- **CLI & Standalone Desktop GUI**: Headless JSON CLI (`fabthermsim`) and optional wxPython desktop GUI (`fabthermsim-gui`) featuring an embedded **Interactive 2D PCB Viewer** for visual pad selection, net highlighting, and mouse-drag heatsink region drawing.
 
 ## Installation
 
@@ -62,6 +62,17 @@ fabthermsim run board.xml --steady-state --current-flow "J1.1->U1.1,U1.2:12A" --
 fabthermsim-gui board.xml
 ```
 
+## Standalone Desktop GUI & Interactive 2D PCB Viewer
+
+Launching `fabthermsim-gui` opens a split workspace with the board/stackup summary on the left and a hardware-independent double-buffered **Interactive 2D PCB Viewer** on the right:
+
+- **Pan & Zoom**: Scroll wheel zooms anchored at the cursor; middle-drag or right-drag pans; double-clicking empty space or pressing `F` / **Fit View** fits the board.
+- **Layer & Overlay Toggles**: Toggle visibility of `F.Cu`, inner layers (`In*`), `B.Cu`, `Vias`, component `Labels`, and `Heatsink` overlays, or filter and search pads by net (`Net:` dropdown) or reference/pin (`Find:` + **Zoom**).
+- **Visual Pad Selection (Power & Current Paths)**:
+  - Click or drag a selection box on the main 2D board (hold `Shift` or `Ctrl` to add/toggle pads) to pre-select heat-source pads before clicking **Configure & Run Simulation...**.
+  - Inside the simulation settings dialog, every **Add Selected** (Heat Sources & Current Heating) and **Pick...** (`From` / `To` current-flow terminals) opens the split **Visual Pad Picker** pairing the 2D PCB canvas with a bidirectionally synchronized pad table and net filter.
+- **Interactive Heatsink Drawing**: Switch to **Draw Heatsink** mode on the toolbar and drag a rectangle directly over the PCB layout to add `User.Eco1` thermal-pad heatsink regions (synchronized with **Define Heatsink Region(s)...**).
+
 ## Architecture (Strategy C)
 
 - `upstream/KiCad_Thermal_Sim/` — Unmodified upstream git submodule tracking `origin/master`.
@@ -69,6 +80,7 @@ fabthermsim-gui board.xml
 - `src/fabthermsim/pcbnew_shim.py` — Standalone `pcbnew` compatibility layer (active only when real `pcbnew` is absent or when loading IPC-2581).
 - `src/fabthermsim/board_adapter.py` — Translates `IPC2581Document` to a duck-typed `BOARD` API (Y-flip, nanometers, stackup, pads, tracks, arcs, vias, zones with cutouts, negative polarity copper, heatsinks).
 - `src/fabthermsim/upstream_bridge.py` — Imports and bridges upstream solver/reporting/GUI modules safely.
+- `src/fabthermsim/board_view_model.py`, `board_canvas.py` — Pure-Python 2D PCB view model, viewport transforms, exact rotated-shape pad hit-testing, and optional wxPython 2D canvas & visual pad picker.
 - `src/fabthermsim/api.py`, `cli.py`, `gui.py` — Standalone Python API, JSON CLI, and wxPython desktop application.
 - `scripts/sync_upstream.py` — Automated upstream submodule sync, native rebuild, and contract verification. See [UPSTREAM_SYNC.md](UPSTREAM_SYNC.md).
 

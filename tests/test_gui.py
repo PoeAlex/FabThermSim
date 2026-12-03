@@ -191,6 +191,21 @@ class _FakeWindow:
     def SetFont(self, font) -> None:
         pass
 
+    def SetFocus(self) -> None:
+        pass
+
+    def CaptureMouse(self) -> None:
+        self._captured = True
+
+    def HasCapture(self) -> bool:
+        return getattr(self, "_captured", False)
+
+    def ReleaseMouse(self) -> None:
+        self._captured = False
+
+    def Refresh(self, erase: bool = True) -> None:
+        pass
+
     def Bind(self, event, handler, source=None) -> None:
         self._handlers[(event, id(source) if source is not None else None)] = handler
 
@@ -298,6 +313,9 @@ class _FakeChoice(_FakeWindow):
         self._choices = list(choices or [])
         self._selection = 0 if self._choices else -1
 
+    def Set(self, choices) -> None:
+        self._choices = list(choices or [])
+
     def SetSelection(self, idx: int) -> None:
         self._selection = int(idx)
 
@@ -400,9 +418,16 @@ class _FakeButton(_FakeWindow):
     def __init__(self, parent, id=None, label: str = "") -> None:
         super().__init__(parent)
         self.label = label
+        self._value = False
 
     def SetLabel(self, label: str) -> None:
         self.label = label
+
+    def SetValue(self, val: bool) -> None:
+        self._value = bool(val)
+
+    def GetValue(self) -> bool:
+        return self._value
 
     def SetDefault(self) -> None:
         pass
@@ -535,10 +560,12 @@ class _FakeWx:
     PD_AUTO_HIDE = 0x08
 
     EVT_BUTTON = "EVT_BUTTON"
+    EVT_TOGGLEBUTTON = "EVT_TOGGLEBUTTON"
     EVT_CHECKBOX = "EVT_CHECKBOX"
     EVT_CHOICE = "EVT_CHOICE"
     EVT_CLOSE = "EVT_CLOSE"
     EVT_LIST_ITEM_SELECTED = "EVT_LIST_ITEM_SELECTED"
+    EVT_LIST_ITEM_DESELECTED = "EVT_LIST_ITEM_DESELECTED"
     EVT_LIST_ITEM_ACTIVATED = "EVT_LIST_ITEM_ACTIVATED"
     EVT_MENU = "EVT_MENU"
     EVT_COLLAPSIBLEPANE_CHANGED = "EVT_COLLAPSIBLEPANE_CHANGED"
@@ -570,6 +597,7 @@ class _FakeWx:
     SpinCtrlDouble = _FakeSpinDouble
     CheckBox = _FakeCheckBox
     Button = _FakeButton
+    ToggleButton = _FakeButton
     Menu = _FakeMenu
     MenuBar = _FakeMenuBar
     Timer = _FakeTimer
@@ -820,3 +848,138 @@ def test_heatsink_regions_dialog_and_main_frame(fake_wx: _FakeWx, gui_board_xml:
     frame._on_about(None)
     assert any("About FabThermSim" in cap for cap, _ in fake_wx.messages)
     frame._on_close(None)
+
+
+def _mouse_ev(px: float, py: float, *, shift: bool = False):
+    return SimpleNamespace(
+        GetPosition=lambda: SimpleNamespace(x=px, y=py),
+        GetX=lambda: px,
+        GetY=lambda: py,
+        ShiftDown=lambda: shift,
+        ControlDown=lambda: False,
+        CmdDown=lambda: False,
+        GetWheelRotation=lambda: 0,
+        Skip=lambda: None,
+    )
+
+
+def test_main_frame_2d_canvas_selection_flows_into_settings_dialog(
+    fake_wx: _FakeWx, gui_board_xml: Path
+):
+    ctrl = gui.StandaloneThermalController(wx_module=fake_wx)
+    ctrl.load_file(gui_board_xml)
+    FrameCls = gui.create_main_frame_class(fake_wx)
+    frame = FrameCls(ctrl)
+
+    # Select U1.37 and Shift-select J1.1 on the embedded 2D board viewer
+    u1_37 = ctrl.view_model.find_pad_by_name("U1.37")
+    j1_1 = ctrl.view_model.find_pad_by_name("J1.1")
+    assert u1_37 is not None and j1_1 is not None
+
+    px0, py0 = frame.board_viewer.canvas.viewport.world_to_screen(u1_37.x_mm, u1_37.y_mm)
+    frame.board_viewer.canvas._on_left_down(_mouse_ev(px0, py0))
+    frame.board_viewer.canvas._on_left_up(_mouse_ev(px0, py0))
+
+    px1, py1 = frame.board_viewer.canvas.viewport.world_to_screen(j1_1.x_mm, j1_1.y_mm)
+    frame.board_viewer.canvas._on_left_down(_mouse_ev(px1, py1, shift=True))
+    frame.board_viewer.canvas._on_left_up(_mouse_ev(px1, py1, shift=True))
+
+    assert "U1-37 [GND]" in frame.lbl_selected_pads.GetLabel()
+    assert "J1-1 [VIN]" in frame.lbl_selected_pads.GetLabel()
+
+    kwargs = ctrl.build_settings_dialog_kwargs(parent_window=frame)
+    assert kwargs["selected_count"] == 2
+    assert len(kwargs["initial_power_pads"]) == 2
+    assert any("U1-37 [GND]" in s for s in kwargs["pad_names"])
+
+    dlg = ctrl.open_settings_dialog(parent_window=frame)
+    power_keys = {p["pad_key"] for p in dlg.power_pads}
+    assert u1_37.pad_key in power_keys
+    assert j1_1.pad_key in power_keys
+    dlg.close_callback()
+    frame._on_close(None)
+
+
+def test_main_frame_heatsink_drag_syncs_controller_and_settings(
+    fake_wx: _FakeWx, gui_board_xml: Path
+):
+    ctrl = gui.StandaloneThermalController(wx_module=fake_wx)
+    ctrl.load_file(gui_board_xml)
+    FrameCls = gui.create_main_frame_class(fake_wx)
+    frame = FrameCls(ctrl)
+
+    frame.board_viewer.set_mode("draw_heatsink")
+    p0 = frame.board_viewer.canvas.viewport.world_to_screen(8.0, -24.0)
+    p1 = frame.board_viewer.canvas.viewport.world_to_screen(28.0, -6.0)
+    frame.board_viewer.canvas._on_left_down(_mouse_ev(*p0))
+    frame.board_viewer.canvas._on_motion(_mouse_ev(*p1))
+    frame.board_viewer.canvas._on_left_up(_mouse_ev(*p1))
+
+    assert len(ctrl.heatsink_regions) == 1
+    assert ctrl.board_summary["custom_heatsink_count"] == 1
+    assert ctrl.board_summary["total_eco1_count"] == 1
+    assert ctrl.heatsink_regions[0]["width_mm"] == pytest.approx(20.0, abs=0.3)
+
+    dlg = ctrl.open_settings_dialog(parent_window=frame)
+    assert dlg.chk_heatsink.GetValue() is True
+    dlg.close_callback()
+
+    frame.board_viewer._on_clear_heatsinks(None)
+    assert ctrl.heatsink_regions == []
+    assert ctrl.board_summary["custom_heatsink_count"] == 0
+    frame._on_close(None)
+
+
+def test_visual_pad_picker_wired_for_heat_sources_and_current_heating(
+    fake_wx: _FakeWx, gui_board_xml: Path, monkeypatch: pytest.MonkeyPatch
+):
+    ctrl = gui.StandaloneThermalController(wx_module=fake_wx)
+    ctrl.load_file(gui_board_xml)
+
+    # Strategy C: upstream PadPickerDialog is wired in memory to VisualPadPickerDialog
+    assert ctrl._gui_dialogs_mod.PadPickerDialog is ctrl._visual_pad_picker_cls
+
+    dlg = ctrl.open_settings_dialog()
+    picker_instances = []
+    orig_init = ctrl._visual_pad_picker_cls.__init__
+
+    def _spy_init(self_dlg, *args, **kwargs):
+        orig_init(self_dlg, *args, **kwargs)
+        picker_instances.append(self_dlg)
+
+    monkeypatch.setattr(ctrl._visual_pad_picker_cls, "__init__", _spy_init)
+
+    # 1. Heat Sources -> "Add Selected" opens VisualPadPickerDialog
+    j1_1_desc = next(p for p in ctrl.board_pads if p["name"] == "J1-1" or "J1" in p["name"])
+    u1_1_desc = next(p for p in ctrl.board_pads if "U1-1" in p["name"] or p["pad_key"] != j1_1_desc["pad_key"])
+    monkeypatch.setattr(
+        ctrl._visual_pad_picker_cls,
+        "get_selected_pads",
+        lambda self_dlg: [dict(u1_1_desc)],
+    )
+    dlg._on_power_add_selection(None)
+    assert len(picker_instances) == 1
+    assert picker_instances[-1].viewer is not None
+    assert any(p["pad_key"] == u1_1_desc["pad_key"] for p in dlg.power_pads)
+
+    # 2. Current Heating -> "Pick..." on From & To opens VisualPadPickerDialog
+    monkeypatch.setattr(
+        ctrl._visual_pad_picker_cls,
+        "get_selected_pads",
+        lambda self_dlg: [dict(j1_1_desc)],
+    )
+    dlg._on_flow_pick_pads("from")
+    assert len(picker_instances) == 2
+    assert picker_instances[-1].viewer is not None
+
+    monkeypatch.setattr(
+        ctrl._visual_pad_picker_cls,
+        "get_selected_pads",
+        lambda self_dlg: [dict(u1_1_desc)],
+    )
+    dlg._on_flow_pick_pads("to")
+    assert len(picker_instances) == 3
+    assert len(dlg.current_flows) == 1
+    assert dlg.current_flows[0]["from_pads"][0]["pad_key"] == j1_1_desc["pad_key"]
+    assert dlg.current_flows[0]["to_pads"][0]["pad_key"] == u1_1_desc["pad_key"]
+    dlg.close_callback()
