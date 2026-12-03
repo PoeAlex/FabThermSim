@@ -102,6 +102,7 @@ class _PackagePin:
     location: Point2D
     xform: Transform2D
     primitive: Optional[PrimitiveShape] = None
+    padstack_def_ref: str = ""
 
 
 @dataclass
@@ -117,7 +118,10 @@ class _PadstackHole:
     drill_y_mm: float
     plating_status: str
     offset: Point2D
+    rotation_deg: float = 0.0
     is_slot: bool = False
+    span_from: Optional[str] = None
+    span_to: Optional[str] = None
 
 
 @dataclass
@@ -127,6 +131,7 @@ class _PadstackPad:
     offset: Point2D
     xform: Transform2D
     primitive: Optional[PrimitiveShape] = None
+    polarity: str = ""
 
 
 @dataclass
@@ -174,6 +179,48 @@ class _RawHoleItem:
     plating_status: str
     rotation_deg: float = 0.0
     is_slot: bool = False
+    span_from: Optional[str] = None
+    span_to: Optional[str] = None
+    component_ref: str = ""
+    pin: str = ""
+
+
+@dataclass
+class _RawPadstackInstance:
+    padstack_def_ref: str
+    layer_ref: str
+    net_name: str
+    polarity: str
+    pad_usage: str
+    location: Optional[Point2D]
+    xform: Transform2D
+    primitive: Optional[PrimitiveShape]
+    component_ref: str
+    pin: str
+
+
+@dataclass
+class _PlacedPadstack:
+    name: str
+    net_name: str
+    pad_usage: str
+    default_plating: str
+    location: Optional[Point2D]
+    xform: Transform2D
+    component_ref: str
+    pin: str
+    has_explicit_placement: bool
+    holes: List[Tuple[_PadstackHole, bool]] = field(default_factory=list)
+    pads: List[Tuple[_PadstackPad, str, str, str, bool]] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class _SetContext:
+    net_name: str = ""
+    polarity: str = "POSITIVE"
+    pad_usage: str = "NONE"
+    geometry_usage: str = ""
+    geometry: str = ""
 
 
 @dataclass
@@ -200,9 +247,13 @@ class _StepBuffer:
     components: Dict[str, IPC2581Component] = field(default_factory=dict)
     logical_nets: Dict[str, List[Tuple[str, str]]] = field(default_factory=dict)
     phy_net_points: Dict[str, List[Tuple[str, float, float]]] = field(default_factory=dict)
+    phy_net_point_details: Dict[str, List[Tuple[str, float, float, str, str]]] = field(default_factory=dict)
     raw_pads: List[_RawPad] = field(default_factory=list)
     raw_features: List[_RawFeatureItem] = field(default_factory=list)
     raw_holes: List[_RawHoleItem] = field(default_factory=list)
+    padstack_instances: List[_RawPadstackInstance] = field(default_factory=list)
+    placed_padstacks: List[_PlacedPadstack] = field(default_factory=list)
+    referenced_padstacks: Set[str] = field(default_factory=set)
     step_repeats: List[_StepRepeatSpec] = field(default_factory=list)
 
 
@@ -314,6 +365,113 @@ def _primitive_outer_diameter_mm(shape: Optional[PrimitiveShape]) -> float:
     return max(w, h)
 
 
+_ANTIPAD_USAGES = frozenset({"ANTIPAD", "ANTI_PAD", "CLEARANCE", "KEEPOUT", "KEEP_OUT"})
+
+
+def _parse_pin_ref_elem(elem: ET.Element) -> Tuple[str, str]:
+    """Extract ``(component_ref, pin)`` from a ``<PinRef>`` element across IPC-2581 dialects."""
+    comp_ref = (
+        elem.attrib.get("componentRef")
+        or elem.attrib.get("refDes")
+        or elem.attrib.get("component")
+        or ""
+    ).strip()
+    pin = (
+        elem.attrib.get("pin")
+        or elem.attrib.get("pinRef")
+        or elem.attrib.get("number")
+        or elem.attrib.get("name")
+        or ""
+    ).strip()
+    if not comp_ref and not pin:
+        title = (elem.attrib.get("title") or "").strip()
+        if "." in title:
+            comp_ref, pin = (part.strip() for part in title.split(".", 1))
+    return comp_ref, pin
+
+
+def _parse_hole_or_slot_def(
+    elem: ET.Element,
+    scale_to_mm: float,
+    line_desc_dict: Dict[str, float],
+    fill_desc_dict: Dict[str, bool],
+    standard_dict: Dict[str, PrimitiveShape],
+    user_dict: Dict[str, PrimitiveShape],
+    default_plating: str = "PLATED",
+) -> Tuple[_PadstackHole, bool]:
+    """Parse ``PadstackHoleDef``, ``LayerHole``, ``Hole``, or ``SlotCavity``."""
+    tag = strip_ns(elem.tag)
+    plating = str(elem.attrib.get("platingStatus") or default_plating or "PLATED").strip().upper()
+    has_explicit_coords = "x" in elem.attrib or "y" in elem.attrib
+    hx = parse_float(elem.attrib.get("x"), 0.0) * scale_to_mm
+    hy = parse_float(elem.attrib.get("y"), 0.0) * scale_to_mm
+    rot_deg = parse_float(elem.attrib.get("rotation"), 0.0)
+    span_from: Optional[str] = None
+    span_to: Optional[str] = None
+
+    if tag == "SlotCavity":
+        dx = 0.0
+        dy = 0.0
+        is_slot = True
+        for sc in elem:
+            stag = strip_ns(sc.tag)
+            if stag == "Location":
+                loc = parse_location(sc, scale_to_mm)
+                hx, hy = loc.x_mm, loc.y_mm
+                has_explicit_coords = True
+            elif stag == "Xform":
+                rot_deg = parse_float(sc.attrib.get("rotation"), rot_deg)
+            elif stag == "Span":
+                span_from = sc.attrib.get("fromLayer")
+                span_to = sc.attrib.get("toLayer")
+            elif stag in _SHAPE_PRIM_TAGS:
+                s_prim = parse_primitive_element(
+                    sc,
+                    scale_to_mm=scale_to_mm,
+                    line_desc_dict=line_desc_dict,
+                    fill_desc_dict=fill_desc_dict,
+                    standard_dict=standard_dict,
+                    user_dict=user_dict,
+                )
+                if s_prim is not None:
+                    dx, dy = _shape_dimensions_mm(s_prim)
+    else:
+        diam = parse_float(elem.attrib.get("diameter") or elem.attrib.get("holeSize"), 0.0) * scale_to_mm
+        raw_xsize = elem.attrib.get("xSize")
+        raw_ysize = elem.attrib.get("ySize")
+        dx = parse_float(raw_xsize, 0.0) * scale_to_mm if raw_xsize is not None else diam
+        dy = parse_float(raw_ysize, 0.0) * scale_to_mm if raw_ysize is not None else diam
+        if dx <= 0.0:
+            dx = diam
+        if dy <= 0.0:
+            dy = diam
+        for hc in elem:
+            htag = strip_ns(hc.tag)
+            if htag == "Location":
+                loc = parse_location(hc, scale_to_mm)
+                hx, hy = loc.x_mm, loc.y_mm
+                has_explicit_coords = True
+            elif htag == "Xform":
+                rot_deg = parse_float(hc.attrib.get("rotation"), rot_deg)
+            elif htag == "Span":
+                span_from = hc.attrib.get("fromLayer")
+                span_to = hc.attrib.get("toLayer")
+        is_slot = abs(dx - dy) > 1e-9
+
+    hole = _PadstackHole(
+        name=elem.attrib.get("name", ""),
+        diameter_mm=dx,
+        drill_y_mm=dy,
+        plating_status=plating,
+        offset=Point2D(hx, hy),
+        rotation_deg=rot_deg,
+        is_slot=is_slot,
+        span_from=span_from,
+        span_to=span_to,
+    )
+    return hole, has_explicit_coords
+
+
 def _extract_package_element(
     elem: ET.Element,
     scale_to_mm: float,
@@ -323,12 +481,30 @@ def _extract_package_element(
     user_dict: Dict[str, PrimitiveShape],
 ) -> _PackageDef:
     """Parse a ``<Package>`` element into ``_PackageDef``."""
-    pkg = _PackageDef(name=elem.attrib.get("name", ""))
+    pkg = _PackageDef(name=(elem.attrib.get("name") or elem.attrib.get("id") or "").strip())
     for child in elem:
         if strip_ns(child.tag) == "Pin":
-            pin_num = child.attrib.get("number", "")
-            loc = Point2D(0.0, 0.0)
-            xf = Transform2D()
+            pin_num = (
+                child.attrib.get("number")
+                or child.attrib.get("name")
+                or child.attrib.get("pin")
+                or ""
+            ).strip()
+            padstack_ref = (
+                child.attrib.get("padstackDefRef")
+                or child.attrib.get("padStackDefRef")
+                or child.attrib.get("padstackRef")
+                or child.attrib.get("padStackRef")
+                or ""
+            ).strip()
+            loc = Point2D(
+                parse_float(child.attrib.get("x"), 0.0) * scale_to_mm,
+                parse_float(child.attrib.get("y"), 0.0) * scale_to_mm,
+            )
+            xf = Transform2D(
+                rotation_deg=parse_float(child.attrib.get("rotation"), 0.0),
+                mirror=parse_bool(child.attrib.get("mirror"), False),
+            )
             prim: Optional[PrimitiveShape] = None
             for pc in child:
                 ptag = strip_ns(pc.tag)
@@ -336,6 +512,9 @@ def _extract_package_element(
                     loc = parse_location(pc, scale_to_mm)
                 elif ptag == "Xform":
                     xf = parse_xform(pc, scale_to_mm)
+                elif ptag in ("PadstackDefRef", "PadStackDefRef", "PadStackRef", "PadstackRef"):
+                    if not padstack_ref:
+                        padstack_ref = (pc.attrib.get("id") or pc.attrib.get("name") or "").strip()
                 elif ptag in _SHAPE_PRIM_TAGS:
                     prim = parse_primitive_element(
                         pc,
@@ -351,6 +530,7 @@ def _extract_package_element(
                     location=loc,
                     xform=xf,
                     primitive=prim,
+                    padstack_def_ref=padstack_ref,
                 )
     return pkg
 
@@ -363,36 +543,32 @@ def _extract_padstack_def(
     standard_dict: Dict[str, PrimitiveShape],
     user_dict: Dict[str, PrimitiveShape],
 ) -> _PadstackDef:
-    """Parse a ``<PadStackDef>`` element."""
-    pdef = _PadstackDef(name=elem.attrib.get("name", ""))
+    """Parse a ``<PadStackDef>`` or ``<PadstackDef>`` element."""
+    pdef = _PadstackDef(name=(elem.attrib.get("name") or elem.attrib.get("id") or "").strip())
     for child in elem:
         tag = strip_ns(child.tag)
-        if tag == "PadstackHoleDef":
-            diam = parse_float(child.attrib.get("diameter"), 0.0) * scale_to_mm
-            dx = parse_float(child.attrib.get("xSize"), diam / scale_to_mm if scale_to_mm else 0.0) * scale_to_mm
-            dy = parse_float(child.attrib.get("ySize"), diam / scale_to_mm if scale_to_mm else 0.0) * scale_to_mm
-            if dx <= 0.0:
-                dx = diam
-            if dy <= 0.0:
-                dy = diam
-            pdef.holes.append(
-                _PadstackHole(
-                    name=child.attrib.get("name", ""),
-                    diameter_mm=dx if dx > 0.0 else diam,
-                    drill_y_mm=dy if dy > 0.0 else diam,
-                    plating_status=str(child.attrib.get("platingStatus", "PLATED")).strip().upper(),
-                    offset=Point2D(
-                        parse_float(child.attrib.get("x"), 0.0) * scale_to_mm,
-                        parse_float(child.attrib.get("y"), 0.0) * scale_to_mm,
-                    ),
-                    is_slot=abs(dx - dy) > 1e-9,
-                )
+        if tag in ("PadstackHoleDef", "PadStackHoleDef", "LayerHole", "Hole", "SlotCavity"):
+            hole, _ = _parse_hole_or_slot_def(
+                child,
+                scale_to_mm,
+                line_desc_dict,
+                fill_desc_dict,
+                standard_dict,
+                user_dict,
             )
-        elif tag == "PadstackPadDef":
+            pdef.holes.append(hole)
+        elif tag in ("PadstackPadDef", "PadStackPadDef", "LayerPad"):
             layer_ref = child.attrib.get("layerRef", "")
-            pad_use = str(child.attrib.get("padUse", "REGULAR")).strip().upper()
-            loc = Point2D(0.0, 0.0)
-            xf = Transform2D()
+            pad_use = str(child.attrib.get("padUse") or child.attrib.get("padUsage") or "REGULAR").strip().upper()
+            pol = str(child.attrib.get("polarity") or "").strip().upper()
+            loc = Point2D(
+                parse_float(child.attrib.get("x"), 0.0) * scale_to_mm,
+                parse_float(child.attrib.get("y"), 0.0) * scale_to_mm,
+            )
+            xf = Transform2D(
+                rotation_deg=parse_float(child.attrib.get("rotation"), 0.0),
+                mirror=parse_bool(child.attrib.get("mirror"), False),
+            )
             prim: Optional[PrimitiveShape] = None
             for pc in child:
                 ptag = strip_ns(pc.tag)
@@ -416,9 +592,138 @@ def _extract_padstack_def(
                     offset=loc,
                     xform=xf,
                     primitive=prim,
+                    polarity=pol,
                 )
             )
     return pdef
+
+
+def _extract_step_padstack(
+    elem: ET.Element,
+    scale_to_mm: float,
+    line_desc_dict: Dict[str, float],
+    fill_desc_dict: Dict[str, bool],
+    standard_dict: Dict[str, PrimitiveShape],
+    user_dict: Dict[str, PrimitiveShape],
+    *,
+    default_layer_ref: str = "",
+    set_ctx: Optional[_SetContext] = None,
+) -> Tuple[_PadstackDef, _PlacedPadstack]:
+    """Parse an IPC-2581 Rev A/B ``<PadStack>`` element (template and/or placed instance)."""
+    name = (elem.attrib.get("name") or elem.attrib.get("id") or "").strip()
+    net_name = (
+        elem.attrib.get("net")
+        or elem.attrib.get("netRef")
+        or (set_ctx.net_name if set_ctx else "")
+    )
+    pad_usage = str(
+        elem.attrib.get("padUsage")
+        or elem.attrib.get("padUse")
+        or (set_ctx.pad_usage if set_ctx else "NONE")
+    ).strip().upper()
+    default_plating = str(elem.attrib.get("platingStatus") or "").strip().upper()
+
+    has_explicit_placement = "x" in elem.attrib or "y" in elem.attrib or set_ctx is not None
+    ps_loc: Optional[Point2D] = (
+        Point2D(
+            parse_float(elem.attrib.get("x"), 0.0) * scale_to_mm,
+            parse_float(elem.attrib.get("y"), 0.0) * scale_to_mm,
+        )
+        if ("x" in elem.attrib or "y" in elem.attrib)
+        else None
+    )
+    ps_xf = Transform2D(
+        rotation_deg=parse_float(elem.attrib.get("rotation"), 0.0),
+        mirror=parse_bool(elem.attrib.get("mirror"), False),
+    )
+    ps_comp_ref = (elem.attrib.get("componentRef") or elem.attrib.get("refDes") or "").strip()
+    ps_pin = (elem.attrib.get("pin") or "").strip()
+
+    pdef = _PadstackDef(name=name)
+    placed_holes: List[Tuple[_PadstackHole, bool]] = []
+    placed_pads: List[Tuple[_PadstackPad, str, str, str, bool]] = []
+
+    for child in elem:
+        tag = strip_ns(child.tag)
+        if tag == "Location":
+            ps_loc = parse_location(child, scale_to_mm)
+            has_explicit_placement = True
+        elif tag == "Xform":
+            ps_xf = parse_xform(child, scale_to_mm)
+        elif tag == "PinRef":
+            ps_comp_ref, ps_pin = _parse_pin_ref_elem(child)
+        elif tag in ("LayerHole", "PadstackHoleDef", "PadStackHoleDef", "Hole", "SlotCavity"):
+            hole, hole_has_coords = _parse_hole_or_slot_def(
+                child,
+                scale_to_mm,
+                line_desc_dict,
+                fill_desc_dict,
+                standard_dict,
+                user_dict,
+                default_plating=default_plating or ("VIA" if pad_usage == "VIA" else "PLATED"),
+            )
+            pdef.holes.append(hole)
+            placed_holes.append((hole, hole_has_coords))
+        elif tag in ("LayerPad", "PadstackPadDef", "PadStackPadDef", "Pad"):
+            lref = (child.attrib.get("layerRef") or default_layer_ref).strip()
+            p_use = str(child.attrib.get("padUse") or child.attrib.get("padUsage") or pad_usage or "REGULAR").strip().upper()
+            p_pol = str(child.attrib.get("polarity") or (set_ctx.polarity if set_ctx else "")).strip().upper()
+            p_net = (child.attrib.get("net") or child.attrib.get("netRef") or net_name).strip()
+            p_cref = (child.attrib.get("componentRef") or "").strip()
+            p_pin = (child.attrib.get("pin") or "").strip()
+            has_pad_loc = "x" in child.attrib or "y" in child.attrib
+            ploc = Point2D(
+                parse_float(child.attrib.get("x"), 0.0) * scale_to_mm,
+                parse_float(child.attrib.get("y"), 0.0) * scale_to_mm,
+            )
+            pxf = Transform2D(
+                rotation_deg=parse_float(child.attrib.get("rotation"), 0.0),
+                mirror=parse_bool(child.attrib.get("mirror"), False),
+            )
+            prim: Optional[PrimitiveShape] = None
+            for pc in child:
+                ptag = strip_ns(pc.tag)
+                if ptag == "Location":
+                    ploc = parse_location(pc, scale_to_mm)
+                    has_pad_loc = True
+                elif ptag == "Xform":
+                    pxf = parse_xform(pc, scale_to_mm)
+                elif ptag == "PinRef":
+                    p_cref, p_pin = _parse_pin_ref_elem(pc)
+                elif ptag in _SHAPE_PRIM_TAGS:
+                    prim = parse_primitive_element(
+                        pc,
+                        scale_to_mm=scale_to_mm,
+                        line_desc_dict=line_desc_dict,
+                        fill_desc_dict=fill_desc_dict,
+                        standard_dict=standard_dict,
+                        user_dict=user_dict,
+                    )
+            ppad = _PadstackPad(
+                layer_ref=lref,
+                pad_use=p_use,
+                offset=ploc,
+                xform=pxf,
+                primitive=prim,
+                polarity=p_pol,
+            )
+            pdef.pads.append(ppad)
+            placed_pads.append((ppad, p_cref, p_pin, p_net, has_pad_loc))
+
+    placed = _PlacedPadstack(
+        name=name,
+        net_name=net_name,
+        pad_usage=pad_usage,
+        default_plating=default_plating,
+        location=ps_loc,
+        xform=ps_xf,
+        component_ref=ps_comp_ref,
+        pin=ps_pin,
+        has_explicit_placement=has_explicit_placement,
+        holes=placed_holes,
+        pads=placed_pads,
+    )
+    return pdef, placed
 
 
 def _extract_component(
@@ -427,11 +732,17 @@ def _extract_component(
     bom_map: Dict[str, _BomEntry],
 ) -> Optional[IPC2581Component]:
     """Parse a ``<Component>`` element merged with BOM metadata."""
-    refdes = elem.attrib.get("refDes", "").strip()
+    refdes = (elem.attrib.get("refDes") or elem.attrib.get("name") or "").strip()
     if not refdes:
         return None
-    loc = Point2D(0.0, 0.0)
-    xf = Transform2D()
+    loc = Point2D(
+        parse_float(elem.attrib.get("x"), 0.0) * scale_to_mm,
+        parse_float(elem.attrib.get("y"), 0.0) * scale_to_mm,
+    )
+    xf = Transform2D(
+        rotation_deg=parse_float(elem.attrib.get("rotation"), 0.0),
+        mirror=parse_bool(elem.attrib.get("mirror"), False),
+    )
     value = elem.attrib.get("value", "").strip()
     for child in elem:
         ctag = strip_ns(child.tag)
@@ -449,7 +760,11 @@ def _extract_component(
         value = bom.value
     part = elem.attrib.get("part", "") or (bom.part if bom else "")
     package_ref = elem.attrib.get("packageRef", "") or (bom.package_ref if bom else "")
-    layer_ref = elem.attrib.get("layerRef", "") or (bom.layer_ref if bom else "")
+    layer_ref = (
+        elem.attrib.get("layerRef", "")
+        or elem.attrib.get("side", "")
+        or (bom.layer_ref if bom else "")
+    )
     populate = bom.populate if bom is not None else True
 
     return IPC2581Component(
@@ -467,11 +782,11 @@ def _extract_component(
     )
 
 
-def _extract_set_items(
-    set_elem: ET.Element,
+def _extract_pad_elem(
+    pad_elem: ET.Element,
     *,
     layer_ref: str,
-    default_polarity: str,
+    set_ctx: _SetContext,
     scale_to_mm: float,
     line_desc_dict: Dict[str, float],
     fill_desc_dict: Dict[str, bool],
@@ -479,145 +794,260 @@ def _extract_set_items(
     user_dict: Dict[str, PrimitiveShape],
     step: _StepBuffer,
 ) -> None:
-    """Extract pads, features, holes, and slot cavities from a ``<Set>`` element."""
-    net_name = set_elem.attrib.get("net", "")
-    polarity = str(set_elem.attrib.get("polarity") or default_polarity or "POSITIVE").strip().upper()
-    pad_usage = str(set_elem.attrib.get("padUsage") or "NONE").strip().upper()
-    geom_usage = str(set_elem.attrib.get("geometryUsage") or "").strip().upper()
-    set_geometry = set_elem.attrib.get("geometry", "")
+    """Extract a ``<Pad>`` element inside a ``<LayerFeature>/<Set>``."""
+    padstack_ref = (
+        pad_elem.attrib.get("padstackDefRef")
+        or pad_elem.attrib.get("padStackDefRef")
+        or pad_elem.attrib.get("padstackRef")
+        or pad_elem.attrib.get("padStackRef")
+        or set_ctx.geometry
+        or ""
+    ).strip()
+    if padstack_ref:
+        step.referenced_padstacks.add(padstack_ref)
 
-    for child in set_elem:
-        tag = strip_ns(child.tag)
+    net_name = (
+        pad_elem.attrib.get("net")
+        or pad_elem.attrib.get("netRef")
+        or set_ctx.net_name
+        or ""
+    )
+    polarity = str(pad_elem.attrib.get("polarity") or set_ctx.polarity or "POSITIVE").strip().upper()
+    pad_usage = str(
+        pad_elem.attrib.get("padUsage")
+        or pad_elem.attrib.get("padUse")
+        or set_ctx.pad_usage
+        or "NONE"
+    ).strip().upper()
 
-        if tag == "Pad":
-            padstack_ref = child.attrib.get("padstackDefRef", "") or set_geometry
-            loc: Optional[Point2D] = None
-            xf = Transform2D()
-            prim: Optional[PrimitiveShape] = None
-            comp_ref = ""
-            pin = ""
-            for pc in child:
-                ptag = strip_ns(pc.tag)
-                if ptag == "Location":
-                    loc = parse_location(pc, scale_to_mm)
-                elif ptag == "Xform":
-                    xf = parse_xform(pc, scale_to_mm)
-                elif ptag == "PinRef":
-                    comp_ref = pc.attrib.get("componentRef", "").strip()
-                    pin = pc.attrib.get("pin", "").strip()
-                elif ptag in _SHAPE_PRIM_TAGS:
-                    prim = parse_primitive_element(
-                        pc,
-                        scale_to_mm=scale_to_mm,
-                        line_desc_dict=line_desc_dict,
-                        fill_desc_dict=fill_desc_dict,
-                        standard_dict=standard_dict,
-                        user_dict=user_dict,
-                    )
-            step.raw_pads.append(
-                _RawPad(
-                    layer_ref=layer_ref,
-                    net_name=net_name,
-                    polarity=polarity,
-                    pad_usage=pad_usage,
-                    padstack_def_ref=padstack_ref,
-                    location=loc,
-                    xform=xf,
-                    primitive=prim,
-                    component_ref=comp_ref,
-                    pin=pin,
-                )
+    loc: Optional[Point2D] = (
+        Point2D(
+            parse_float(pad_elem.attrib.get("x"), 0.0) * scale_to_mm,
+            parse_float(pad_elem.attrib.get("y"), 0.0) * scale_to_mm,
+        )
+        if ("x" in pad_elem.attrib or "y" in pad_elem.attrib)
+        else None
+    )
+    xf = Transform2D(
+        rotation_deg=parse_float(pad_elem.attrib.get("rotation"), 0.0),
+        mirror=parse_bool(pad_elem.attrib.get("mirror"), False),
+    )
+    prim: Optional[PrimitiveShape] = None
+    comp_ref = (pad_elem.attrib.get("componentRef") or pad_elem.attrib.get("refDes") or "").strip()
+    pin = (pad_elem.attrib.get("pin") or "").strip()
+
+    for pc in pad_elem:
+        ptag = strip_ns(pc.tag)
+        if ptag == "Location":
+            loc = parse_location(pc, scale_to_mm)
+        elif ptag == "Xform":
+            xf = parse_xform(pc, scale_to_mm)
+        elif ptag == "PinRef":
+            comp_ref, pin = _parse_pin_ref_elem(pc)
+        elif ptag in _SHAPE_PRIM_TAGS:
+            prim = parse_primitive_element(
+                pc,
+                scale_to_mm=scale_to_mm,
+                line_desc_dict=line_desc_dict,
+                fill_desc_dict=fill_desc_dict,
+                standard_dict=standard_dict,
+                user_dict=user_dict,
             )
 
-        elif tag == "Features":
-            cur_loc = Point2D(0.0, 0.0)
-            cur_xf = Transform2D()
-            for fc in child:
-                ftag = strip_ns(fc.tag)
-                if ftag == "Location":
-                    cur_loc = parse_location(fc, scale_to_mm)
-                elif ftag == "Xform":
-                    cur_xf = parse_xform(fc, scale_to_mm)
-                elif ftag in _SHAPE_PRIM_TAGS:
-                    shape = parse_primitive_element(
-                        fc,
-                        scale_to_mm=scale_to_mm,
-                        line_desc_dict=line_desc_dict,
-                        fill_desc_dict=fill_desc_dict,
-                        standard_dict=standard_dict,
-                        user_dict=user_dict,
-                    )
-                    if shape is not None:
-                        step.raw_features.append(
-                            _RawFeatureItem(
-                                layer_ref=layer_ref,
-                                net_name=net_name,
-                                polarity=polarity,
-                                geometry_usage=geom_usage,
-                                location=cur_loc,
-                                xform=cur_xf,
-                                shape=shape,
-                            )
-                        )
+    step.raw_pads.append(
+        _RawPad(
+            layer_ref=layer_ref,
+            net_name=net_name,
+            polarity=polarity,
+            pad_usage=pad_usage,
+            padstack_def_ref=padstack_ref,
+            location=loc,
+            xform=xf,
+            primitive=prim,
+            component_ref=comp_ref,
+            pin=pin,
+        )
+    )
 
-        elif tag == "Hole":
-            diam = parse_float(child.attrib.get("diameter"), 0.0) * scale_to_mm
-            plating = str(child.attrib.get("platingStatus", "PLATED")).strip().upper()
-            hx = parse_float(child.attrib.get("x"), 0.0) * scale_to_mm
-            hy = parse_float(child.attrib.get("y"), 0.0) * scale_to_mm
-            step.raw_holes.append(
-                _RawHoleItem(
-                    layer_ref=layer_ref,
-                    net_name=net_name,
-                    padstack_def_ref=set_geometry,
-                    name=child.attrib.get("name", ""),
-                    x_mm=hx,
-                    y_mm=hy,
-                    drill_x_mm=diam,
-                    drill_y_mm=diam,
-                    plating_status=plating,
-                    is_slot=False,
-                )
+
+def _extract_padstack_instance_elem(
+    inst_elem: ET.Element,
+    *,
+    layer_ref: str,
+    set_ctx: Optional[_SetContext],
+    scale_to_mm: float,
+    line_desc_dict: Dict[str, float],
+    fill_desc_dict: Dict[str, bool],
+    standard_dict: Dict[str, PrimitiveShape],
+    user_dict: Dict[str, PrimitiveShape],
+    step: _StepBuffer,
+) -> None:
+    """Extract a Rev C ``<PadstackInstance>`` element."""
+    padstack_ref = (
+        inst_elem.attrib.get("padstackDefRef")
+        or inst_elem.attrib.get("padStackDefRef")
+        or inst_elem.attrib.get("padstackRef")
+        or inst_elem.attrib.get("padStackRef")
+        or inst_elem.attrib.get("name")
+        or (set_ctx.geometry if set_ctx else "")
+        or ""
+    ).strip()
+    if padstack_ref:
+        step.referenced_padstacks.add(padstack_ref)
+
+    net_name = (
+        inst_elem.attrib.get("net")
+        or inst_elem.attrib.get("netRef")
+        or (set_ctx.net_name if set_ctx else "")
+        or ""
+    )
+    polarity = str(
+        inst_elem.attrib.get("polarity")
+        or (set_ctx.polarity if set_ctx else "POSITIVE")
+        or "POSITIVE"
+    ).strip().upper()
+    pad_usage = str(
+        inst_elem.attrib.get("padUsage")
+        or inst_elem.attrib.get("padUse")
+        or (set_ctx.pad_usage if set_ctx else "NONE")
+        or "NONE"
+    ).strip().upper()
+    eff_layer = (inst_elem.attrib.get("layerRef") or layer_ref).strip()
+
+    loc: Optional[Point2D] = (
+        Point2D(
+            parse_float(inst_elem.attrib.get("x"), 0.0) * scale_to_mm,
+            parse_float(inst_elem.attrib.get("y"), 0.0) * scale_to_mm,
+        )
+        if ("x" in inst_elem.attrib or "y" in inst_elem.attrib)
+        else None
+    )
+    xf = Transform2D(
+        rotation_deg=parse_float(inst_elem.attrib.get("rotation"), 0.0),
+        mirror=parse_bool(inst_elem.attrib.get("mirror"), False),
+    )
+    prim: Optional[PrimitiveShape] = None
+    comp_ref = (inst_elem.attrib.get("componentRef") or inst_elem.attrib.get("refDes") or "").strip()
+    pin = (inst_elem.attrib.get("pin") or "").strip()
+
+    for pc in inst_elem:
+        ptag = strip_ns(pc.tag)
+        if ptag == "Location":
+            loc = parse_location(pc, scale_to_mm)
+        elif ptag == "Xform":
+            xf = parse_xform(pc, scale_to_mm)
+        elif ptag == "PinRef":
+            comp_ref, pin = _parse_pin_ref_elem(pc)
+        elif ptag in _SHAPE_PRIM_TAGS:
+            prim = parse_primitive_element(
+                pc,
+                scale_to_mm=scale_to_mm,
+                line_desc_dict=line_desc_dict,
+                fill_desc_dict=fill_desc_dict,
+                standard_dict=standard_dict,
+                user_dict=user_dict,
             )
 
-        elif tag == "SlotCavity":
-            plating = str(child.attrib.get("platingStatus", "PLATED")).strip().upper()
-            loc = Point2D(0.0, 0.0)
-            xf = Transform2D()
-            slot_w = 0.0
-            slot_h = 0.0
-            for sc in child:
-                stag = strip_ns(sc.tag)
-                if stag == "Location":
-                    loc = parse_location(sc, scale_to_mm)
-                elif stag == "Xform":
-                    xf = parse_xform(sc, scale_to_mm)
-                elif stag in _SHAPE_PRIM_TAGS:
-                    s_prim = parse_primitive_element(
-                        sc,
-                        scale_to_mm=scale_to_mm,
-                        line_desc_dict=line_desc_dict,
-                        fill_desc_dict=fill_desc_dict,
-                        standard_dict=standard_dict,
-                        user_dict=user_dict,
-                    )
-                    if s_prim is not None:
-                        slot_w, slot_h = _shape_dimensions_mm(s_prim)
-            step.raw_holes.append(
-                _RawHoleItem(
-                    layer_ref=layer_ref,
-                    net_name=net_name,
-                    padstack_def_ref=set_geometry,
-                    name=child.attrib.get("name", ""),
-                    x_mm=loc.x_mm,
-                    y_mm=loc.y_mm,
-                    drill_x_mm=slot_w,
-                    drill_y_mm=slot_h,
-                    plating_status=plating,
-                    rotation_deg=xf.rotation_deg,
-                    is_slot=True,
-                )
+    step.padstack_instances.append(
+        _RawPadstackInstance(
+            padstack_def_ref=padstack_ref,
+            layer_ref=eff_layer,
+            net_name=net_name,
+            polarity=polarity,
+            pad_usage=pad_usage,
+            location=loc,
+            xform=xf,
+            primitive=prim,
+            component_ref=comp_ref,
+            pin=pin,
+        )
+    )
+
+
+def _extract_features_elem(
+    feat_elem: ET.Element,
+    *,
+    layer_ref: str,
+    set_ctx: _SetContext,
+    scale_to_mm: float,
+    line_desc_dict: Dict[str, float],
+    fill_desc_dict: Dict[str, bool],
+    standard_dict: Dict[str, PrimitiveShape],
+    user_dict: Dict[str, PrimitiveShape],
+    step: _StepBuffer,
+) -> None:
+    """Extract shapes from a ``<Features>`` element."""
+    cur_loc = Point2D(0.0, 0.0)
+    cur_xf = Transform2D()
+    for fc in feat_elem:
+        ftag = strip_ns(fc.tag)
+        if ftag == "Location":
+            cur_loc = parse_location(fc, scale_to_mm)
+        elif ftag == "Xform":
+            cur_xf = parse_xform(fc, scale_to_mm)
+        elif ftag in _SHAPE_PRIM_TAGS:
+            shape = parse_primitive_element(
+                fc,
+                scale_to_mm=scale_to_mm,
+                line_desc_dict=line_desc_dict,
+                fill_desc_dict=fill_desc_dict,
+                standard_dict=standard_dict,
+                user_dict=user_dict,
             )
+            if shape is not None:
+                step.raw_features.append(
+                    _RawFeatureItem(
+                        layer_ref=layer_ref,
+                        net_name=set_ctx.net_name,
+                        polarity=set_ctx.polarity,
+                        geometry_usage=set_ctx.geometry_usage,
+                        location=cur_loc,
+                        xform=cur_xf,
+                        shape=shape,
+                    )
+                )
+
+
+def _extract_set_child_hole(
+    hole_elem: ET.Element,
+    *,
+    layer_ref: str,
+    set_ctx: _SetContext,
+    scale_to_mm: float,
+    line_desc_dict: Dict[str, float],
+    fill_desc_dict: Dict[str, bool],
+    standard_dict: Dict[str, PrimitiveShape],
+    user_dict: Dict[str, PrimitiveShape],
+    step: _StepBuffer,
+) -> None:
+    """Extract a ``<Hole>`` or ``<SlotCavity>`` inside ``<LayerFeature>/<Set>``."""
+    hole, _ = _parse_hole_or_slot_def(
+        hole_elem,
+        scale_to_mm,
+        line_desc_dict,
+        fill_desc_dict,
+        standard_dict,
+        user_dict,
+    )
+    if set_ctx.geometry:
+        step.referenced_padstacks.add(set_ctx.geometry)
+    step.raw_holes.append(
+        _RawHoleItem(
+            layer_ref=layer_ref,
+            net_name=set_ctx.net_name,
+            padstack_def_ref=set_ctx.geometry,
+            name=hole.name,
+            x_mm=hole.offset.x_mm,
+            y_mm=hole.offset.y_mm,
+            drill_x_mm=hole.diameter_mm,
+            drill_y_mm=hole.drill_y_mm,
+            plating_status=hole.plating_status,
+            rotation_deg=hole.rotation_deg,
+            is_slot=hole.is_slot,
+            span_from=hole.span_from,
+            span_to=hole.span_to,
+        )
+    )
 
 
 def _expand_step_repeats(
@@ -644,9 +1074,13 @@ def _expand_step_repeats(
         components=dict(base.components),
         logical_nets={k: list(v) for k, v in base.logical_nets.items()},
         phy_net_points={k: list(v) for k, v in base.phy_net_points.items()},
+        phy_net_point_details={k: list(v) for k, v in base.phy_net_point_details.items()},
         raw_pads=list(base.raw_pads),
         raw_features=list(base.raw_features),
         raw_holes=list(base.raw_holes),
+        padstack_instances=list(base.padstack_instances),
+        placed_padstacks=list(base.placed_padstacks),
+        referenced_padstacks=set(base.referenced_padstacks),
     )
 
     for rep in base.step_repeats:
@@ -655,6 +1089,7 @@ def _expand_step_repeats(
         sub = _expand_step_repeats(rep.step_ref, steps, visited)
         out.packages.update(sub.packages)
         out.padstacks.update(sub.padstacks)
+        out.referenced_padstacks.update(sub.referenced_padstacks)
 
         for ix in range(max(1, rep.nx)):
             for iy in range(max(1, rep.ny)):
@@ -685,6 +1120,23 @@ def _expand_step_repeats(
                         populate=comp.populate,
                     )
 
+                for nname, prefs in sub.logical_nets.items():
+                    out_prefs = out.logical_nets.setdefault(nname, [])
+                    for cref, pin in prefs:
+                        out_prefs.append((f"{cref}{suffix}" if cref else "", pin))
+
+                for nname, ppts in sub.phy_net_points.items():
+                    out_pts = out.phy_net_points.setdefault(nname, [])
+                    for lref, px, py in ppts:
+                        npt = apply_xform_to_point(Point2D(px, py), inst_xf)
+                        out_pts.append((lref, npt.x_mm, npt.y_mm))
+
+                for nname, pdets in sub.phy_net_point_details.items():
+                    out_dets = out.phy_net_point_details.setdefault(nname, [])
+                    for lref, px, py, cref, pin in pdets:
+                        npt = apply_xform_to_point(Point2D(px, py), inst_xf)
+                        out_dets.append((lref, npt.x_mm, npt.y_mm, f"{cref}{suffix}" if cref else "", pin))
+
                 for pad in sub.raw_pads:
                     ploc = apply_xform_to_point(pad.location, inst_xf) if pad.location else None
                     new_comp = f"{pad.component_ref}{suffix}" if pad.component_ref else ""
@@ -700,6 +1152,54 @@ def _expand_step_repeats(
                             primitive=pad.primitive,
                             component_ref=new_comp,
                             pin=pad.pin,
+                        )
+                    )
+
+                for inst in sub.padstack_instances:
+                    iloc = apply_xform_to_point(inst.location, inst_xf) if inst.location else None
+                    new_comp = f"{inst.component_ref}{suffix}" if inst.component_ref else ""
+                    out.padstack_instances.append(
+                        _RawPadstackInstance(
+                            padstack_def_ref=inst.padstack_def_ref,
+                            layer_ref=inst.layer_ref,
+                            net_name=inst.net_name,
+                            polarity=inst.polarity,
+                            pad_usage=inst.pad_usage,
+                            location=iloc,
+                            xform=compose_xforms(inst_xf, inst.xform),
+                            primitive=inst.primitive,
+                            component_ref=new_comp,
+                            pin=inst.pin,
+                        )
+                    )
+
+                for ps in sub.placed_padstacks:
+                    base_pt = ps.location or Point2D(0.0, 0.0)
+                    new_loc = apply_xform_to_point(base_pt, inst_xf)
+                    new_comp = f"{ps.component_ref}{suffix}" if ps.component_ref else ""
+                    new_pads = [
+                        (
+                            pp,
+                            f"{p_cref}{suffix}" if p_cref else "",
+                            p_pin,
+                            p_net,
+                            has_loc,
+                        )
+                        for pp, p_cref, p_pin, p_net, has_loc in ps.pads
+                    ]
+                    out.placed_padstacks.append(
+                        _PlacedPadstack(
+                            name=ps.name,
+                            net_name=ps.net_name,
+                            pad_usage=ps.pad_usage,
+                            default_plating=ps.default_plating,
+                            location=new_loc,
+                            xform=compose_xforms(inst_xf, ps.xform),
+                            component_ref=new_comp,
+                            pin=ps.pin,
+                            has_explicit_placement=ps.has_explicit_placement,
+                            holes=list(ps.holes),
+                            pads=new_pads,
                         )
                     )
 
@@ -732,6 +1232,10 @@ def _expand_step_repeats(
                             plating_status=hole.plating_status,
                             rotation_deg=(hole.rotation_deg + rep.rotation_deg) % 360.0,
                             is_slot=hole.is_slot,
+                            span_from=hole.span_from,
+                            span_to=hole.span_to,
+                            component_ref=f"{hole.component_ref}{suffix}" if hole.component_ref else "",
+                            pin=hole.pin,
                         )
                     )
     return out
@@ -1049,6 +1553,9 @@ def _parse_ipc2581_stream(stream: BinaryIO, source_path: str = "") -> IPC2581Doc
     steps: Dict[str, _StepBuffer] = {}
     active_step: Optional[_StepBuffer] = None
     active_layer_ref = ""
+    in_layer_feature = False
+    set_stack: List[_SetContext] = []
+    in_padstack_depth = 0
 
     # Scope unit scales
     dict_line_scale = 1.0
@@ -1116,6 +1623,43 @@ def _parse_ipc2581_stream(stream: BinaryIO, source_path: str = "") -> IPC2581Doc
                         steps[sname] = active_step
                 elif tag == "LayerFeature":
                     active_layer_ref = elem.attrib.get("layerRef", "")
+                    in_layer_feature = True
+                    set_stack.clear()
+                elif tag == "Set" and active_step is not None and in_layer_feature:
+                    parent_ctx = set_stack[-1] if set_stack else None
+                    ldef = layer_defs.get(active_layer_ref)
+                    default_pol = ldef.polarity if ldef is not None else "POSITIVE"
+                    set_stack.append(
+                        _SetContext(
+                            net_name=(
+                                elem.attrib.get("net")
+                                or elem.attrib.get("netRef")
+                                or (parent_ctx.net_name if parent_ctx else "")
+                            ),
+                            polarity=str(
+                                elem.attrib.get("polarity")
+                                or (parent_ctx.polarity if parent_ctx else default_pol)
+                                or "POSITIVE"
+                            ).strip().upper(),
+                            pad_usage=str(
+                                elem.attrib.get("padUsage")
+                                or elem.attrib.get("padUse")
+                                or (parent_ctx.pad_usage if parent_ctx else "NONE")
+                                or "NONE"
+                            ).strip().upper(),
+                            geometry_usage=str(
+                                elem.attrib.get("geometryUsage")
+                                or (parent_ctx.geometry_usage if parent_ctx else "")
+                                or ""
+                            ).strip().upper(),
+                            geometry=(
+                                elem.attrib.get("geometry")
+                                or (parent_ctx.geometry if parent_ctx else "")
+                            ),
+                        )
+                    )
+                elif tag in ("PadStackDef", "PadstackDef", "PadStack") and active_step is not None:
+                    in_padstack_depth += 1
 
             else:  # event == "end"
                 if tag == "StepRef" and in_content:
@@ -1340,7 +1884,8 @@ def _parse_ipc2581_stream(stream: BinaryIO, source_path: str = "") -> IPC2581Doc
                             active_step.packages[pkg.name] = pkg
                         elem.clear()
 
-                    elif tag == "PadStackDef":
+                    elif tag in ("PadStackDef", "PadstackDef"):
+                        in_padstack_depth = max(0, in_padstack_depth - 1)
                         pdef = _extract_padstack_def(
                             elem,
                             cad_scale,
@@ -1351,6 +1896,39 @@ def _parse_ipc2581_stream(stream: BinaryIO, source_path: str = "") -> IPC2581Doc
                         )
                         if pdef.name:
                             active_step.padstacks[pdef.name] = pdef
+                        elem.clear()
+
+                    elif tag == "PadStack":
+                        in_padstack_depth = max(0, in_padstack_depth - 1)
+                        ctx = set_stack[-1] if (in_layer_feature and set_stack) else None
+                        pdef, placed = _extract_step_padstack(
+                            elem,
+                            cad_scale,
+                            line_desc_dict,
+                            fill_desc_dict,
+                            standard_dict,
+                            user_dict,
+                            default_layer_ref=active_layer_ref if in_layer_feature else "",
+                            set_ctx=ctx,
+                        )
+                        if pdef.name:
+                            active_step.padstacks[pdef.name] = pdef
+                        active_step.placed_padstacks.append(placed)
+                        elem.clear()
+
+                    elif tag in ("PadstackInstance", "PadStackInstance") and in_padstack_depth == 0:
+                        ctx = set_stack[-1] if (in_layer_feature and set_stack) else None
+                        _extract_padstack_instance_elem(
+                            elem,
+                            layer_ref=active_layer_ref if in_layer_feature else "",
+                            set_ctx=ctx,
+                            scale_to_mm=cad_scale,
+                            line_desc_dict=line_desc_dict,
+                            fill_desc_dict=fill_desc_dict,
+                            standard_dict=standard_dict,
+                            user_dict=user_dict,
+                            step=active_step,
+                        )
                         elem.clear()
 
                     elif tag == "Component":
@@ -1365,8 +1943,7 @@ def _parse_ipc2581_stream(stream: BinaryIO, source_path: str = "") -> IPC2581Doc
                             pin_refs = active_step.logical_nets.setdefault(nname, [])
                             for child in elem:
                                 if strip_ns(child.tag) == "PinRef":
-                                    cref = child.attrib.get("componentRef", "").strip()
-                                    pin = child.attrib.get("pin", "").strip()
+                                    cref, pin = _parse_pin_ref_elem(child)
                                     if cref and pin:
                                         pin_refs.append((cref, pin))
                         elem.clear()
@@ -1378,12 +1955,22 @@ def _parse_ipc2581_stream(stream: BinaryIO, source_path: str = "") -> IPC2581Doc
                                 nname_inner = pnet.attrib.get("name", "") or group_name
                                 if nname_inner:
                                     pts_inner = active_step.phy_net_points.setdefault(nname_inner, [])
+                                    dets_inner = active_step.phy_net_point_details.setdefault(nname_inner, [])
                                     for pnt in pnet:
                                         if strip_ns(pnt.tag) == "PhyNetPoint":
                                             lref = pnt.attrib.get("layerRef", "")
                                             px = parse_float(pnt.attrib.get("x"), 0.0) * cad_scale
                                             py = parse_float(pnt.attrib.get("y"), 0.0) * cad_scale
                                             pts_inner.append((lref, px, py))
+                                            p_cref = (pnt.attrib.get("componentRef") or pnt.attrib.get("refDes") or "").strip()
+                                            p_pin = (pnt.attrib.get("pin") or "").strip()
+                                            if not p_cref or not p_pin:
+                                                for pchild in pnt:
+                                                    if strip_ns(pchild.tag) == "PinRef":
+                                                        p_cref, p_pin = _parse_pin_ref_elem(pchild)
+                                                        if p_cref and p_pin:
+                                                            break
+                                            dets_inner.append((lref, px, py, p_cref, p_pin))
                         elem.clear()
 
                     elif tag == "StepRepeat":
@@ -1404,28 +1991,77 @@ def _parse_ipc2581_stream(stream: BinaryIO, source_path: str = "") -> IPC2581Doc
                             )
                         elem.clear()
 
-                    elif tag == "Set":
-                        ldef = layer_defs.get(active_layer_ref)
-                        default_pol = ldef.polarity if ldef is not None else "POSITIVE"
-                        _extract_set_items(
-                            elem,
-                            layer_ref=active_layer_ref,
-                            default_polarity=default_pol,
-                            scale_to_mm=cad_scale,
-                            line_desc_dict=line_desc_dict,
-                            fill_desc_dict=fill_desc_dict,
-                            standard_dict=standard_dict,
-                            user_dict=user_dict,
-                            step=active_step,
-                        )
-                        elem.clear()
+                    elif in_layer_feature and in_padstack_depth == 0:
+                        if tag == "Pad":
+                            ldef = layer_defs.get(active_layer_ref)
+                            default_pol = ldef.polarity if ldef is not None else "POSITIVE"
+                            ctx = set_stack[-1] if set_stack else _SetContext(polarity=default_pol)
+                            _extract_pad_elem(
+                                elem,
+                                layer_ref=active_layer_ref,
+                                set_ctx=ctx,
+                                scale_to_mm=cad_scale,
+                                line_desc_dict=line_desc_dict,
+                                fill_desc_dict=fill_desc_dict,
+                                standard_dict=standard_dict,
+                                user_dict=user_dict,
+                                step=active_step,
+                            )
+                            elem.clear()
+                        elif tag == "Features":
+                            ldef = layer_defs.get(active_layer_ref)
+                            default_pol = ldef.polarity if ldef is not None else "POSITIVE"
+                            ctx = set_stack[-1] if set_stack else _SetContext(polarity=default_pol)
+                            _extract_features_elem(
+                                elem,
+                                layer_ref=active_layer_ref,
+                                set_ctx=ctx,
+                                scale_to_mm=cad_scale,
+                                line_desc_dict=line_desc_dict,
+                                fill_desc_dict=fill_desc_dict,
+                                standard_dict=standard_dict,
+                                user_dict=user_dict,
+                                step=active_step,
+                            )
+                            elem.clear()
+                        elif tag in ("Hole", "SlotCavity"):
+                            ldef = layer_defs.get(active_layer_ref)
+                            default_pol = ldef.polarity if ldef is not None else "POSITIVE"
+                            ctx = set_stack[-1] if set_stack else _SetContext(polarity=default_pol)
+                            _extract_set_child_hole(
+                                elem,
+                                layer_ref=active_layer_ref,
+                                set_ctx=ctx,
+                                scale_to_mm=cad_scale,
+                                line_desc_dict=line_desc_dict,
+                                fill_desc_dict=fill_desc_dict,
+                                standard_dict=standard_dict,
+                                user_dict=user_dict,
+                                step=active_step,
+                            )
+                            elem.clear()
+                        elif tag == "Set":
+                            if set_stack:
+                                set_stack.pop()
+                            elem.clear()
+                        elif tag == "LayerFeature":
+                            active_layer_ref = ""
+                            in_layer_feature = False
+                            set_stack.clear()
+                            elem.clear()
 
                     elif tag == "LayerFeature":
                         active_layer_ref = ""
+                        in_layer_feature = False
+                        set_stack.clear()
                         elem.clear()
 
                     elif tag == "Step":
                         active_step = None
+                        active_layer_ref = ""
+                        in_layer_feature = False
+                        set_stack.clear()
+                        in_padstack_depth = 0
     except ET.ParseError as exc:
         raise ValueError(f"Malformed IPC-2581 XML in {source_path!r}: {exc}") from exc
 
@@ -1446,7 +2082,13 @@ def _parse_ipc2581_stream(stream: BinaryIO, source_path: str = "") -> IPC2581Doc
     if not primary_name:
         primary_name = max(
             steps.keys(),
-            key=lambda k: len(steps[k].raw_pads) + len(steps[k].raw_features),
+            key=lambda k: (
+                len(steps[k].raw_pads)
+                + len(steps[k].raw_features)
+                + len(steps[k].padstack_instances)
+                + len(steps[k].placed_padstacks)
+                + len(steps[k].components)
+            ),
         )
 
     step = _expand_step_repeats(primary_name, steps, visited=set())
@@ -1463,6 +2105,37 @@ def _parse_ipc2581_stream(stream: BinaryIO, source_path: str = "") -> IPC2581Doc
     copper_names = [c.name for c in stackup.copper_layers]
     copper_set = set(copper_names)
 
+    # Canonical layer name lookup (handles case differences & TOP/BOTTOM aliases)
+    copper_ci: Dict[str, str] = {c.name.upper(): c.name for c in stackup.copper_layers}
+    if stackup.copper_layers:
+        top_cu = next((c.name for c in stackup.copper_layers if c.side == "TOP"), copper_names[0])
+        copper_ci.setdefault("TOP", top_cu)
+        copper_ci.setdefault("TOP LAYER", top_cu)
+        copper_ci.setdefault("F.CU", top_cu)
+    if len(copper_names) >= 2:
+        bot_cu = next((c.name for c in reversed(stackup.copper_layers) if c.side == "BOTTOM"), copper_names[-1])
+        copper_ci.setdefault("BOTTOM", bot_cu)
+        copper_ci.setdefault("BOTTOM LAYER", bot_cu)
+        copper_ci.setdefault("B.CU", bot_cu)
+    layer_defs_ci: Dict[str, IPC2581LayerDef] = {k.upper(): v for k, v in layer_defs.items()}
+
+    def _canonical_layer_ref(lref: str) -> str:
+        if not lref:
+            return ""
+        if lref in copper_set or lref in layer_defs:
+            return lref
+        up = lref.strip().upper()
+        if up in copper_ci:
+            return copper_ci[up]
+        if up in layer_defs_ci:
+            return layer_defs_ci[up].name
+        return lref
+
+    def _lookup_layer_def(lref: str) -> Optional[IPC2581LayerDef]:
+        if not lref:
+            return None
+        return layer_defs.get(lref) or layer_defs_ci.get(lref.strip().upper())
+
     # Resolve any deferred dictionary refs inside packages, padstacks, raw_pads, raw_features
     for pkg in step.packages.values():
         for pin in pkg.pins.values():
@@ -1477,13 +2150,218 @@ def _parse_ipc2581_stream(stream: BinaryIO, source_path: str = "") -> IPC2581Doc
         for cref, pin in prefs:
             pin_to_net[(cref, pin)] = nname
 
-    # Index holes & slots from DRILL / ROUT layers
+    # Expand Rev A/B placed <PadStack> elements
+    for ps in step.placed_padstacks:
+        is_placed = (
+            ps.has_explicit_placement
+            or bool(ps.component_ref)
+            or bool(ps.net_name)
+            or any(hc or h.offset.x_mm != 0.0 or h.offset.y_mm != 0.0 for h, hc in ps.holes)
+            or any(
+                has_loc or bool(p_cref) or bool(p_net) or pp.offset.x_mm != 0.0 or pp.offset.y_mm != 0.0
+                for pp, p_cref, _, p_net, has_loc in ps.pads
+            )
+        )
+        if not is_placed or (
+            ps.name in step.referenced_padstacks
+            and not ps.has_explicit_placement
+            and not ps.component_ref
+            and not ps.net_name
+        ):
+            continue
+
+        base_loc = ps.location or Point2D(0.0, 0.0)
+        any_pad_pinref = any(bool(c) for _, c, _, _, _ in ps.pads)
+        is_via_ps = (
+            (ps.pad_usage == "VIA" or any(h.plating_status == "VIA" for h, _ in ps.holes))
+            and not ps.component_ref
+            and not ps.pin
+            and not any_pad_pinref
+        )
+        for h, _ in ps.holes:
+            if h.diameter_mm <= 0.0 and h.drill_y_mm <= 0.0:
+                continue
+            hpt = apply_xform_to_point(h.offset, ps.xform, base_loc)
+            step.raw_holes.append(
+                _RawHoleItem(
+                    layer_ref="",
+                    net_name=ps.net_name,
+                    padstack_def_ref=ps.name,
+                    name=h.name,
+                    x_mm=hpt.x_mm,
+                    y_mm=hpt.y_mm,
+                    drill_x_mm=h.diameter_mm,
+                    drill_y_mm=h.drill_y_mm,
+                    plating_status="VIA" if is_via_ps else h.plating_status,
+                    rotation_deg=(h.rotation_deg + ps.xform.rotation_deg) % 360.0,
+                    is_slot=h.is_slot,
+                    span_from=h.span_from,
+                    span_to=h.span_to,
+                    component_ref=ps.component_ref,
+                    pin=ps.pin,
+                )
+            )
+        for pp, p_cref, p_pin, p_net, _ in ps.pads:
+            eff_pol = pp.polarity or "POSITIVE"
+            if pp.pad_use in _ANTIPAD_USAGES and eff_pol != "NEGATIVE":
+                continue
+            ploc = apply_xform_to_point(pp.offset, ps.xform, base_loc)
+            pxf = compose_xforms(ps.xform, pp.xform)
+            cref = p_cref or ps.component_ref
+            pin = p_pin or ps.pin
+            usage = (
+                "VIA"
+                if (is_via_ps or pp.pad_use == "VIA") and not cref and not pin
+                else (ps.pad_usage if ps.pad_usage != "NONE" else pp.pad_use)
+            )
+            step.raw_pads.append(
+                _RawPad(
+                    layer_ref=pp.layer_ref,
+                    net_name=p_net or ps.net_name,
+                    polarity=eff_pol,
+                    pad_usage=usage,
+                    padstack_def_ref=ps.name,
+                    location=ploc,
+                    xform=pxf,
+                    primitive=_resolve_primitive_ref(pp.primitive, standard_dict, user_dict),
+                    component_ref=cref,
+                    pin=pin,
+                )
+            )
+
+    # Expand Rev C <PadstackInstance> elements
+    for inst in step.padstack_instances:
+        inst_loc = inst.location
+        inst_xf = inst.xform
+        if inst_loc is None and inst.component_ref and inst.component_ref in step.components:
+            comp = step.components[inst.component_ref]
+            pkg = step.packages.get(comp.package_ref)
+            comp_xf = Transform2D(
+                x_offset_mm=comp.x_mm,
+                y_offset_mm=comp.y_mm,
+                rotation_deg=comp.rotation_deg,
+                mirror=comp.mirror,
+            )
+            if pkg is not None and inst.pin in pkg.pins:
+                ppin = pkg.pins[inst.pin]
+                inst_loc = apply_xform_to_point(ppin.location, comp_xf)
+                comb_xf = compose_xforms(comp_xf, ppin.xform)
+                inst_xf = Transform2D(
+                    rotation_deg=comb_xf.rotation_deg,
+                    mirror=comb_xf.mirror,
+                    scale=comb_xf.scale,
+                )
+            else:
+                inst_loc = Point2D(comp.x_mm, comp.y_mm)
+                inst_xf = Transform2D(
+                    rotation_deg=comp_xf.rotation_deg,
+                    mirror=comp_xf.mirror,
+                    scale=comp_xf.scale,
+                )
+        if inst_loc is None:
+            inst_loc = Point2D(0.0, 0.0)
+
+        pdef = step.padstacks.get(inst.padstack_def_ref)
+        if pdef is not None:
+            is_via_inst = (
+                (inst.pad_usage == "VIA" or any(h.plating_status == "VIA" for h in pdef.holes))
+                and not inst.component_ref
+                and not inst.pin
+            )
+            for h in pdef.holes:
+                if h.diameter_mm <= 0.0 and h.drill_y_mm <= 0.0:
+                    continue
+                hpt = apply_xform_to_point(h.offset, inst_xf, inst_loc)
+                step.raw_holes.append(
+                    _RawHoleItem(
+                        layer_ref=inst.layer_ref,
+                        net_name=inst.net_name,
+                        padstack_def_ref=inst.padstack_def_ref,
+                        name=h.name,
+                        x_mm=hpt.x_mm,
+                        y_mm=hpt.y_mm,
+                        drill_x_mm=h.diameter_mm,
+                        drill_y_mm=h.drill_y_mm,
+                        plating_status="VIA" if is_via_inst else h.plating_status,
+                        rotation_deg=(h.rotation_deg + inst_xf.rotation_deg) % 360.0,
+                        is_slot=h.is_slot,
+                        span_from=h.span_from,
+                        span_to=h.span_to,
+                        component_ref=inst.component_ref,
+                        pin=inst.pin,
+                    )
+                )
+            emitted_any_pad = False
+            for pp in pdef.pads:
+                eff_pol = pp.polarity or inst.polarity or "POSITIVE"
+                if pp.pad_use in _ANTIPAD_USAGES and eff_pol != "NEGATIVE":
+                    continue
+                if inst.layer_ref and _canonical_layer_ref(pp.layer_ref) != _canonical_layer_ref(inst.layer_ref):
+                    # When instance specifies a single layer, keep all layers for PTH/multilayer padstacks
+                    if not pdef.holes and len(pdef.pads) == 1:
+                        pass
+                ploc = apply_xform_to_point(pp.offset, inst_xf, inst_loc)
+                pxf = compose_xforms(inst_xf, pp.xform)
+                usage = (
+                    "VIA"
+                    if (is_via_inst or pp.pad_use == "VIA") and not inst.component_ref and not inst.pin
+                    else (inst.pad_usage if inst.pad_usage != "NONE" else pp.pad_use)
+                )
+                step.raw_pads.append(
+                    _RawPad(
+                        layer_ref=pp.layer_ref or inst.layer_ref,
+                        net_name=inst.net_name,
+                        polarity=eff_pol,
+                        pad_usage=usage,
+                        padstack_def_ref=inst.padstack_def_ref,
+                        location=ploc,
+                        xform=pxf,
+                        primitive=_resolve_primitive_ref(pp.primitive or inst.primitive, standard_dict, user_dict),
+                        component_ref=inst.component_ref,
+                        pin=inst.pin,
+                    )
+                )
+                emitted_any_pad = True
+            if not emitted_any_pad and inst.layer_ref:
+                step.raw_pads.append(
+                    _RawPad(
+                        layer_ref=inst.layer_ref,
+                        net_name=inst.net_name,
+                        polarity=inst.polarity,
+                        pad_usage=inst.pad_usage,
+                        padstack_def_ref=inst.padstack_def_ref,
+                        location=inst_loc,
+                        xform=inst_xf,
+                        primitive=_resolve_primitive_ref(inst.primitive, standard_dict, user_dict),
+                        component_ref=inst.component_ref,
+                        pin=inst.pin,
+                    )
+                )
+        elif inst.layer_ref:
+            step.raw_pads.append(
+                _RawPad(
+                    layer_ref=inst.layer_ref,
+                    net_name=inst.net_name,
+                    polarity=inst.polarity,
+                    pad_usage=inst.pad_usage,
+                    padstack_def_ref=inst.padstack_def_ref,
+                    location=inst_loc,
+                    xform=inst_xf,
+                    primitive=_resolve_primitive_ref(inst.primitive, standard_dict, user_dict),
+                    component_ref=inst.component_ref,
+                    pin=inst.pin,
+                )
+            )
+
+    # Index holes & slots from DRILL / ROUT layers and PadStacks
     non_via_hole_index: Dict[Tuple[int, int], List[_RawHoleItem]] = {}
     via_hole_items: List[_RawHoleItem] = []
     other_hole_items: List[_RawHoleItem] = []
 
     for h in step.raw_holes:
-        h_net = h.net_name
+        h.layer_ref = _canonical_layer_ref(h.layer_ref)
+        h.span_from = _canonical_layer_ref(h.span_from) if h.span_from else None
+        h.span_to = _canonical_layer_ref(h.span_to) if h.span_to else None
         if h.plating_status == "VIA":
             via_hole_items.append(h)
         else:
@@ -1508,13 +2386,17 @@ def _parse_ipc2581_stream(stream: BinaryIO, source_path: str = "") -> IPC2581Doc
         return best
 
     def _resolve_hole_layers(h: _RawHoleItem) -> Tuple[Tuple[str, ...], Optional[str], Optional[str]]:
-        ld = layer_defs.get(h.layer_ref)
+        if h.span_from or h.span_to:
+            span = resolve_layer_span(h.span_from, h.span_to, copper_names)
+            return span, h.span_from, h.span_to
+        ld = _lookup_layer_def(h.layer_ref)
         if ld is not None and (ld.span_from or ld.span_to):
             span = resolve_layer_span(ld.span_from, ld.span_to, copper_names)
             return span, ld.span_from, ld.span_to
         if h.padstack_def_ref and h.padstack_def_ref in step.padstacks:
             pdef = step.padstacks[h.padstack_def_ref]
-            cu_layers = [pp.layer_ref for pp in pdef.pads if pp.layer_ref in copper_set]
+            cu_layers = [_canonical_layer_ref(pp.layer_ref) for pp in pdef.pads]
+            cu_layers = [lr for lr in cu_layers if lr in copper_set]
             if cu_layers:
                 # Preserve stackup order
                 cu_set = set(cu_layers)
@@ -1528,9 +2410,15 @@ def _parse_ipc2581_stream(stream: BinaryIO, source_path: str = "") -> IPC2581Doc
     comp_raw_pads: List[_RawPad] = []
 
     for rp in step.raw_pads:
+        rp.layer_ref = _canonical_layer_ref(rp.layer_ref)
         # Filter out non-conductor pads (solder mask, solder paste, silkscreen)
-        ld = layer_defs.get(rp.layer_ref)
+        ld = _lookup_layer_def(rp.layer_ref)
         if not is_conductor_layer(ld, rp.layer_ref) and rp.layer_ref not in copper_set:
+            continue
+
+        # Skip positive anti-pad / clearance definitions on positive layers
+        is_neg_layer = ld is not None and (ld.polarity or "POSITIVE").upper() == "NEGATIVE"
+        if rp.pad_usage in _ANTIPAD_USAGES and not is_neg_layer and rp.polarity != "NEGATIVE":
             continue
 
         rp.primitive = _resolve_primitive_ref(rp.primitive, standard_dict, user_dict)
@@ -1548,9 +2436,16 @@ def _parse_ipc2581_stream(stream: BinaryIO, source_path: str = "") -> IPC2581Doc
                     mirror=comp.mirror,
                 )
                 rp.location = apply_xform_to_point(ppin.location, comp_xf)
-                rp.xform = compose_xforms(comp_xf, ppin.xform)
+                comb_xf = compose_xforms(comp_xf, ppin.xform)
+                rp.xform = Transform2D(
+                    rotation_deg=comb_xf.rotation_deg,
+                    mirror=comb_xf.mirror,
+                    scale=comb_xf.scale,
+                )
                 if rp.primitive is None:
                     rp.primitive = ppin.primitive
+                if not rp.padstack_def_ref and ppin.padstack_def_ref:
+                    rp.padstack_def_ref = ppin.padstack_def_ref
             else:
                 rp.location = Point2D(comp.x_mm, comp.y_mm)
 
@@ -1561,11 +2456,16 @@ def _parse_ipc2581_stream(stream: BinaryIO, source_path: str = "") -> IPC2581Doc
         if rp.primitive is None and rp.padstack_def_ref in step.padstacks:
             pdef = step.padstacks[rp.padstack_def_ref]
             for pp in pdef.pads:
-                if pp.layer_ref == rp.layer_ref and pp.primitive is not None:
+                if pp.pad_use in _ANTIPAD_USAGES:
+                    continue
+                if _canonical_layer_ref(pp.layer_ref) == rp.layer_ref and pp.primitive is not None:
                     rp.primitive = pp.primitive
                     break
-            if rp.primitive is None and pdef.pads:
-                rp.primitive = pdef.pads[0].primitive
+            if rp.primitive is None:
+                for pp in pdef.pads:
+                    if pp.pad_use not in _ANTIPAD_USAGES and pp.primitive is not None:
+                        rp.primitive = pp.primitive
+                        break
 
         if not rp.net_name and rp.component_ref and rp.pin:
             rp.net_name = pin_to_net.get((rp.component_ref, rp.pin), "")
@@ -1577,6 +2477,254 @@ def _parse_ipc2581_stream(stream: BinaryIO, source_path: str = "") -> IPC2581Doc
         else:
             comp_raw_pads.append(rp)
 
+    # Spatial index for PhyNetPoint pin/net linkage
+    phy_pt_index: Dict[Tuple[int, int], List[Tuple[str, float, float, str, str, str]]] = {}
+    for nname, pdets in step.phy_net_point_details.items():
+        for lref, px, py, p_cref, p_pin in pdets:
+            canon_lr = _canonical_layer_ref(lref)
+            bucket = (int(round(px * 40.0)), int(round(py * 40.0)))  # 25 um bucket
+            phy_pt_index.setdefault(bucket, []).append((canon_lr, px, py, nname, p_cref, p_pin))
+
+    # Spatial index for Component + Package/Pin world coordinates
+    # Entry: (comp, ppin, world_pt, world_xf, comp_layer, is_pth_pin)
+    comp_pin_entries: List[Tuple[IPC2581Component, _PackagePin, Point2D, Transform2D, str, bool]] = []
+    comp_pin_index: Dict[Tuple[int, int], List[Tuple[IPC2581Component, _PackagePin, Point2D, Transform2D, str, bool]]] = {}
+    for comp in step.components.values():
+        pkg = step.packages.get(comp.package_ref)
+        if pkg is None:
+            continue
+        comp_xf = Transform2D(
+            x_offset_mm=comp.x_mm,
+            y_offset_mm=comp.y_mm,
+            rotation_deg=comp.rotation_deg,
+            mirror=comp.mirror,
+        )
+        comp_layer = _canonical_layer_ref(comp.layer_ref)
+        if comp_layer not in copper_set and copper_names:
+            comp_layer = copper_names[-1] if (comp.mirror and len(copper_names) >= 2) else copper_names[0]
+        for ppin in pkg.pins.values():
+            world_pt = apply_xform_to_point(ppin.location, comp_xf)
+            world_xf = compose_xforms(comp_xf, ppin.xform)
+            pdef_pin = step.padstacks.get(ppin.padstack_def_ref)
+            is_pth_pin = (
+                comp.mount_type.strip().upper() == "THMT"
+                or (pdef_pin is not None and any(h.diameter_mm > 0.0 or h.drill_y_mm > 0.0 for h in pdef_pin.holes))
+                or _find_matching_hole(world_pt.x_mm, world_pt.y_mm, ppin.padstack_def_ref) is not None
+            )
+            entry = (comp, ppin, world_pt, world_xf, comp_layer, is_pth_pin)
+            comp_pin_entries.append(entry)
+            bucket = (int(round(world_pt.x_mm * 40.0)), int(round(world_pt.y_mm * 40.0)))
+            comp_pin_index.setdefault(bucket, []).append(entry)
+
+    def _match_phy_point(
+        x_mm: float, y_mm: float, layer_ref: str, *, require_pin: bool = False
+    ) -> Optional[Tuple[str, str, str]]:
+        bx = int(round(x_mm * 40.0))
+        by = int(round(y_mm * 40.0))
+        best: Optional[Tuple[int, float, str, str, str]] = None
+        max_d2 = 0.025 * 0.025
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for clr, px, py, nname, cref, pin in phy_pt_index.get((bx + dx, by + dy), ()):
+                    if require_pin and (not cref or not pin):
+                        continue
+                    d2 = (px - x_mm) ** 2 + (py - y_mm) ** 2
+                    if d2 > max_d2:
+                        continue
+                    layer_rank = 0 if (not clr or clr == layer_ref) else 1
+                    score = (layer_rank, d2)
+                    if best is None or score < (best[0], best[1]):
+                        best = (layer_rank, d2, nname, cref, pin)
+        if best is None:
+            return None
+        return best[2], best[3], best[4]
+
+    # Track all copper layers appearing at each XY so THT/stacked pads without <Hole> link cleanly
+    raw_pad_layers_at_coord: Dict[Tuple[int, int], Set[str]] = {}
+    for rp in comp_raw_pads:
+        if rp.location is not None and rp.layer_ref:
+            c_key = (int(round(rp.location.x_mm * 40.0)), int(round(rp.location.y_mm * 40.0)))
+            raw_pad_layers_at_coord.setdefault(c_key, set()).add(rp.layer_ref)
+
+    # Pass 1: Link unreferenced pads (missing PinRef / net) via PhyNetPoint & Package/Pin
+    for rp in comp_raw_pads:
+        assert rp.location is not None
+        matched_hole = _find_matching_hole(rp.location.x_mm, rp.location.y_mm, rp.padstack_def_ref)
+        if not rp.component_ref or not rp.pin:
+            if matched_hole is not None and matched_hole.component_ref and matched_hole.pin:
+                rp.component_ref = matched_hole.component_ref
+                rp.pin = matched_hole.pin
+            else:
+                phy_hit = _match_phy_point(rp.location.x_mm, rp.location.y_mm, rp.layer_ref, require_pin=True)
+                if phy_hit is not None:
+                    p_net, p_cref, p_pin = phy_hit
+                    rp.component_ref = p_cref
+                    rp.pin = p_pin
+                    if not rp.net_name and p_net:
+                        rp.net_name = p_net
+
+        if not rp.component_ref or not rp.pin:
+            bx = int(round(rp.location.x_mm * 40.0))
+            by = int(round(rp.location.y_mm * 40.0))
+            is_multilayer_coord = any(
+                len(raw_pad_layers_at_coord.get((bx + ox, by + oy), ())) > 1
+                for ox in (-1, 0, 1)
+                for oy in (-1, 0, 1)
+            )
+            best_cand: Optional[Tuple[int, float, IPC2581Component, _PackagePin]] = None
+            max_d2 = 0.025 * 0.025
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for comp, ppin, wpt, _, comp_layer, is_pth_pin in comp_pin_index.get((bx + dx, by + dy), ()):
+                        d2 = (wpt.x_mm - rp.location.x_mm) ** 2 + (wpt.y_mm - rp.location.y_mm) ** 2
+                        if d2 > max_d2:
+                            continue
+                        same_layer = (comp_layer == rp.layer_ref) or (not comp.layer_ref)
+                        if not same_layer and not is_pth_pin and matched_hole is None and not is_multilayer_coord:
+                            continue
+                        layer_rank = 0 if same_layer else 1
+                        if best_cand is None or (layer_rank, d2) < (best_cand[0], best_cand[1]):
+                            best_cand = (layer_rank, d2, comp, ppin)
+            if best_cand is not None:
+                _, _, comp, ppin = best_cand
+                rp.component_ref = comp.refdes
+                rp.pin = ppin.number
+                if rp.primitive is None and ppin.primitive is not None:
+                    rp.primitive = ppin.primitive
+                if not rp.padstack_def_ref and ppin.padstack_def_ref:
+                    rp.padstack_def_ref = ppin.padstack_def_ref
+
+        if not rp.net_name and rp.component_ref and rp.pin:
+            rp.net_name = pin_to_net.get((rp.component_ref, rp.pin), "")
+        if not rp.net_name:
+            phy_hit = _match_phy_point(rp.location.x_mm, rp.location.y_mm, rp.layer_ref, require_pin=False)
+            if phy_hit is not None and phy_hit[0]:
+                rp.net_name = phy_hit[0]
+
+    # Pass 2: Synthesize missing component pads from Component + Package/Pin when omitted from LayerFeature
+    present_comp_pins: Set[Tuple[str, str]] = {
+        (rp.component_ref, rp.pin)
+        for rp in comp_raw_pads
+        if rp.component_ref and rp.pin
+    }
+    present_pad_coords: Set[Tuple[str, int, int]] = {
+        (
+            rp.layer_ref,
+            int(round(rp.location.x_mm * 40.0)),
+            int(round(rp.location.y_mm * 40.0)),
+        )
+        for rp in comp_raw_pads
+        if rp.location is not None
+    }
+    for comp, ppin, world_pt, world_xf, comp_layer, _ in comp_pin_entries:
+        if (comp.refdes, ppin.number) in present_comp_pins:
+            continue
+        p_net = pin_to_net.get((comp.refdes, ppin.number), "")
+        if not p_net:
+            phy_hit = _match_phy_point(world_pt.x_mm, world_pt.y_mm, comp_layer, require_pin=False)
+            if phy_hit is not None and phy_hit[0]:
+                p_net = phy_hit[0]
+
+        pin_rot_xf = Transform2D(
+            rotation_deg=world_xf.rotation_deg,
+            mirror=world_xf.mirror,
+            scale=world_xf.scale,
+        )
+        pdef_pin = step.padstacks.get(ppin.padstack_def_ref)
+        if pdef_pin is not None:
+            for h in pdef_pin.holes:
+                if h.diameter_mm <= 0.0 and h.drill_y_mm <= 0.0:
+                    continue
+                hpt = apply_xform_to_point(h.offset, pin_rot_xf, world_pt)
+                if _find_matching_hole(hpt.x_mm, hpt.y_mm, ppin.padstack_def_ref) is None:
+                    h_item = _RawHoleItem(
+                        layer_ref="",
+                        net_name=p_net,
+                        padstack_def_ref=ppin.padstack_def_ref,
+                        name=h.name,
+                        x_mm=hpt.x_mm,
+                        y_mm=hpt.y_mm,
+                        drill_x_mm=h.diameter_mm,
+                        drill_y_mm=h.drill_y_mm,
+                        plating_status=h.plating_status,
+                        rotation_deg=(h.rotation_deg + pin_rot_xf.rotation_deg) % 360.0,
+                        is_slot=h.is_slot,
+                        span_from=h.span_from,
+                        span_to=h.span_to,
+                        component_ref=comp.refdes,
+                        pin=ppin.number,
+                    )
+                    other_hole_items.append(h_item)
+                    hkey = (int(round(h_item.x_mm * 200.0)), int(round(h_item.y_mm * 200.0)))
+                    non_via_hole_index.setdefault(hkey, []).append(h_item)
+
+            emitted_from_ps = False
+            for pp in pdef_pin.pads:
+                if pp.pad_use in _ANTIPAD_USAGES:
+                    continue
+                lr = _canonical_layer_ref(pp.layer_ref)
+                ld = _lookup_layer_def(lr)
+                if not is_conductor_layer(ld, lr) and lr not in copper_set:
+                    continue
+                ploc = apply_xform_to_point(pp.offset, pin_rot_xf, world_pt)
+                coord_key = (lr, int(round(ploc.x_mm * 40.0)), int(round(ploc.y_mm * 40.0)))
+                if coord_key in present_pad_coords:
+                    continue
+                prim = _resolve_primitive_ref(pp.primitive or ppin.primitive, standard_dict, user_dict)
+                if prim is None:
+                    continue
+                comb_pad_xf = compose_xforms(pin_rot_xf, pp.xform)
+                comp_raw_pads.append(
+                    _RawPad(
+                        layer_ref=lr,
+                        net_name=p_net,
+                        polarity=pp.polarity or "POSITIVE",
+                        pad_usage=pp.pad_use or "TOEPRINT",
+                        padstack_def_ref=ppin.padstack_def_ref,
+                        location=ploc,
+                        xform=Transform2D(
+                            rotation_deg=comb_pad_xf.rotation_deg,
+                            mirror=comb_pad_xf.mirror,
+                            scale=comb_pad_xf.scale,
+                        ),
+                        primitive=prim,
+                        component_ref=comp.refdes,
+                        pin=ppin.number,
+                    )
+                )
+                present_pad_coords.add(coord_key)
+                emitted_from_ps = True
+            if emitted_from_ps:
+                present_comp_pins.add((comp.refdes, ppin.number))
+                continue
+
+        if ppin.primitive is not None and comp_layer:
+            prim = _resolve_primitive_ref(ppin.primitive, standard_dict, user_dict)
+            if prim is None:
+                continue
+            w_mm, h_mm = _shape_dimensions_mm(prim)
+            if w_mm <= 0.0 and h_mm <= 0.0 and prim.polygon is None:
+                continue
+            coord_key = (comp_layer, int(round(world_pt.x_mm * 40.0)), int(round(world_pt.y_mm * 40.0)))
+            if coord_key in present_pad_coords:
+                continue
+            comp_raw_pads.append(
+                _RawPad(
+                    layer_ref=comp_layer,
+                    net_name=p_net,
+                    polarity="POSITIVE",
+                    pad_usage="TOEPRINT",
+                    padstack_def_ref=ppin.padstack_def_ref,
+                    location=world_pt,
+                    xform=pin_rot_xf,
+                    primitive=prim,
+                    component_ref=comp.refdes,
+                    pin=ppin.number,
+                )
+            )
+            present_pad_coords.add(coord_key)
+            present_comp_pins.add((comp.refdes, ppin.number))
+
     # Consolidate component/standalone pads across copper layers (for PTH/multilayer pads)
     grouped_pads: Dict[Tuple[object, ...], List[_RawPad]] = {}
     group_order: List[Tuple[object, ...]] = []
@@ -1587,9 +2735,10 @@ def _parse_ipc2581_stream(stream: BinaryIO, source_path: str = "") -> IPC2581Doc
         matched_hole = _find_matching_hole(rp.location.x_mm, rp.location.y_mm, rp.padstack_def_ref)
         has_hole = matched_hole is not None or (pdef is not None and len(pdef.holes) > 0)
 
-        if has_hole and rp.component_ref and rp.pin:
+        if (has_hole or True) and rp.component_ref and rp.pin:
+            # Consolidate pads sharing (component_ref, pin, x, y, padstack_def_ref) across copper layers
             gkey: Tuple[object, ...] = (
-                "PTH",
+                "PTH" if has_hole else "MULTILAYER",
                 rp.component_ref,
                 rp.pin,
                 int(round(rp.location.x_mm * 1000.0)),
@@ -1725,10 +2874,11 @@ def _parse_ipc2581_stream(stream: BinaryIO, source_path: str = "") -> IPC2581Doc
         # Check PadStackDef pads first
         if vh.padstack_def_ref and vh.padstack_def_ref in step.padstacks:
             for pp in step.padstacks[vh.padstack_def_ref].pads:
-                if pp.layer_ref in copper_set:
+                canon_lr = _canonical_layer_ref(pp.layer_ref)
+                if canon_lr in copper_set and pp.pad_use not in _ANTIPAD_USAGES:
                     d = _primitive_outer_diameter_mm(pp.primitive)
                     if d > 0.0:
-                        per_layer_diams[pp.layer_ref] = d
+                        per_layer_diams[canon_lr] = d
 
         # Overlay explicit LayerFeature via pads at the same coordinate
         for dx in (-1, 0, 1):
@@ -1806,10 +2956,11 @@ def _parse_ipc2581_stream(stream: BinaryIO, source_path: str = "") -> IPC2581Doc
         per_layer_diams = {}
         if oh.padstack_def_ref and oh.padstack_def_ref in step.padstacks:
             for pp in step.padstacks[oh.padstack_def_ref].pads:
-                if pp.layer_ref in copper_set:
+                canon_lr = _canonical_layer_ref(pp.layer_ref)
+                if canon_lr in copper_set and pp.pad_use not in _ANTIPAD_USAGES:
                     d = _primitive_outer_diameter_mm(pp.primitive)
                     if d > 0.0:
-                        per_layer_diams[pp.layer_ref] = d
+                        per_layer_diams[canon_lr] = d
         outer_d = max(per_layer_diams.values(), default=0.0)
         cref, pin, pnet = pad_link_by_hole_id.get(id(oh), ("", "", ""))
         holes_out.append(
@@ -1844,13 +2995,14 @@ def _parse_ipc2581_stream(stream: BinaryIO, source_path: str = "") -> IPC2581Doc
         resolved = _resolve_primitive_ref(feat.shape, standard_dict, user_dict)
         if resolved is None:
             continue
-        ld = layer_defs.get(feat.layer_ref)
-        if is_conductor_layer(ld, feat.layer_ref) or feat.layer_ref in copper_set:
+        feat_lr = _canonical_layer_ref(feat.layer_ref)
+        ld = _lookup_layer_def(feat_lr)
+        if is_conductor_layer(ld, feat_lr) or feat_lr in copper_set:
             _emit_conductor_feature(
                 resolved,
                 feat.location,
                 feat.xform,
-                layer_ref=feat.layer_ref,
+                layer_ref=feat_lr,
                 net_name=feat.net_name,
                 polarity=feat.polarity,
                 geometry_usage=feat.geometry_usage,
@@ -1863,12 +3015,12 @@ def _parse_ipc2581_stream(stream: BinaryIO, source_path: str = "") -> IPC2581Doc
                 resolved,
                 feat.location,
                 feat.xform,
-                layer_ref=feat.layer_ref,
+                layer_ref=feat_lr,
                 out_shapes=doc_shapes_out,
             )
 
     eco1_shapes_out = [
-        s for s in doc_shapes_out if is_eco1_layer(layer_defs.get(s.layer_ref), s.layer_ref)
+        s for s in doc_shapes_out if is_eco1_layer(_lookup_layer_def(s.layer_ref), s.layer_ref)
     ]
 
     # Consolidate nets

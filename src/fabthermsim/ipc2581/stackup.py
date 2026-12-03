@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -20,7 +21,57 @@ CONDUCTOR_FUNCTIONS = frozenset({
     "PLANE",
     "POWER_GROUND",
     "MIXED",
+    "COPPER",
+    "ROUTING",
+    "CONDUCTIVE",
+    "POWER",
+    "GROUND",
 })
+
+_NON_CONDUCTOR_NAME_HINTS = (
+    "MASK",
+    "PASTE",
+    "SILK",
+    "DRILL",
+    "ROUT",
+    "DIELECTRIC",
+    "DIEL",
+    "PREPREG",
+    "CORE",
+    "COURTYARD",
+    "ASSEMBLY",
+    "FAB",
+    "DOC",
+    "OUTLINE",
+    "EDGE",
+    "ECO",
+    "MARGIN",
+    "KEEP",
+    "ADHESIVE",
+    "GLUE",
+)
+
+_CONDUCTOR_NAME_EXACT = frozenset({
+    "TOP",
+    "BOTTOM",
+    "TOP LAYER",
+    "BOTTOM LAYER",
+    "TOP_LAYER",
+    "BOTTOM_LAYER",
+    "TOPLAYER",
+    "BOTTOMLAYER",
+    "COMP",
+    "SOLDER",
+    "GTL",
+    "GBL",
+    "GND",
+    "PWR",
+    "VCC",
+})
+
+_CONDUCTOR_NAME_RE = re.compile(
+    r"^(?:L\d+|LYR_?\d+|LAYER_?\d+|SIGNAL(?:_?\d+)?|INNER(?:_?\d+)?|IN\d+|MID(?:_?\d+)?|PLANE(?:_?\d+)?|PWR(?:_?\d+)?|GND(?:_?\d+)?)$"
+)
 
 DIELECTRIC_FUNCTIONS = frozenset({
     "DIELPREG",
@@ -78,7 +129,13 @@ def is_conductor_layer(layer_def: Optional[IPC2581LayerDef], name: str = "") -> 
         if fn:
             return False
     norm = name.strip().upper()
-    return norm.endswith(".CU") or norm in {"TOP", "BOTTOM", "GND", "PWR"}
+    if not norm:
+        return False
+    if norm.endswith(".CU") or norm in _CONDUCTOR_NAME_EXACT:
+        return True
+    if any(hint in norm for hint in _NON_CONDUCTOR_NAME_HINTS):
+        return False
+    return bool(_CONDUCTOR_NAME_RE.match(norm))
 
 
 def is_dielectric_layer(layer_def: Optional[IPC2581LayerDef], name: str = "") -> bool:
@@ -165,8 +222,9 @@ def resolve_stackup(
     dielectric_entries: List[Tuple[int, RawStackupLayer, Optional[IPC2581LayerDef]]] = []
     mask_thickness_sum = 0.0
 
+    layer_defs_ci = {k.upper(): v for k, v in layer_defs.items()}
     for idx, entry in enumerate(entries):
-        ld = layer_defs.get(entry.name)
+        ld = layer_defs.get(entry.name) or layer_defs_ci.get(entry.name.upper())
         spec = specs.get(entry.spec_ref)
         th = entry.thickness_mm
         if (th is None or th <= 0.0) and spec is not None and spec.thickness_mm is not None:
@@ -318,8 +376,24 @@ def resolve_layer_span(
         return tuple(copper_names)
 
     name_to_idx = {name: idx for idx, name in enumerate(copper_names)}
-    i0 = name_to_idx.get(span_from or "")
-    i1 = name_to_idx.get(span_to or "")
+    name_to_idx_ci = {name.upper(): idx for idx, name in enumerate(copper_names)}
+    name_to_idx_ci.setdefault("TOP", 0)
+    name_to_idx_ci.setdefault("TOP LAYER", 0)
+    name_to_idx_ci.setdefault("F.CU", 0)
+    if len(copper_names) >= 2:
+        name_to_idx_ci.setdefault("BOTTOM", len(copper_names) - 1)
+        name_to_idx_ci.setdefault("BOTTOM LAYER", len(copper_names) - 1)
+        name_to_idx_ci.setdefault("B.CU", len(copper_names) - 1)
+
+    def _lookup(ref: Optional[str]) -> Optional[int]:
+        if not ref:
+            return None
+        if ref in name_to_idx:
+            return name_to_idx[ref]
+        return name_to_idx_ci.get(ref.strip().upper())
+
+    i0 = _lookup(span_from)
+    i1 = _lookup(span_to)
     if i0 is None and i1 is None:
         return tuple(copper_names)
     if i0 is None:

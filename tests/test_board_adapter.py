@@ -641,3 +641,162 @@ def test_geometry_cache_key_invalidates_on_file_change(tmp_path: Path):
     # Heatsink region change also changes board drawings count/bbox
     b3 = load_board(xml_copy, heatsink_regions=[(5.0, 5.0, 20.0, 20.0)], force_shim=True)
     assert len(b3.GetDrawings()) == len(b2.GetDrawings()) + 1
+
+
+def test_negative_plane_preserves_pth_pads_and_top_bottom_aliases():
+    """Verify PTH pads are preserved on boards with negative internal planes and TOP/BOTTOM aliases resolve."""
+    doc = _make_sample_doc(layer_count=4, negative_plane_layer=True)
+    board = adapt_document_to_board(doc)
+
+    fps = {fp.GetReference(): fp for fp in board.Footprints()}
+    j1_pads = {p.GetNumber(): p for p in fps["J1"].Pads()}
+    assert "1" in j1_pads
+    p_pth = j1_pads["1"]
+    assert p_pth.GetAttribute() == pcbnew_shim.PAD_ATTRIB_PTH
+    # PTH pad must occupy positive copper layers (F.Cu, In2.Cu, B.Cu), skipping negative In1.Cu
+    lset = p_pth.GetLayerSet()
+    assert lset.Contains(pcbnew_shim.F_Cu)
+    assert not lset.Contains(pcbnew_shim.In1_Cu)
+    assert lset.Contains(pcbnew_shim.In2_Cu)
+    assert lset.Contains(pcbnew_shim.B_Cu)
+
+    # TOP / BOTTOM canonical aliases resolve even when layers are named Top Layer / Bottom Layer
+    doc2 = _make_sample_doc(layer_count=2)
+    doc2.stackup = IPC2581Stackup(
+        name="Named2L",
+        copper_layers=(
+            IPC2581CopperLayer(order=0, name="Top Layer", thickness_mm=0.035, side="TOP"),
+            IPC2581CopperLayer(order=1, name="Bottom Layer", thickness_mm=0.035, side="BOTTOM"),
+        ),
+        dielectric_layers=doc2.stackup.dielectric_layers,
+        dielectric_gaps_mm=doc2.stackup.dielectric_gaps_mm,
+        board_thickness_mm=doc2.stackup.board_thickness_mm,
+    )
+    board2 = adapt_document_to_board(doc2)
+    assert board2.GetLayerID("TOP") == pcbnew_shim.F_Cu
+    assert board2.GetLayerID("BOTTOM") == pcbnew_shim.B_Cu
+
+
+def test_all_component_and_standalone_pads_available_for_selection(monkeypatch):
+    """Ensure ThermalPlugin and BoardViewModel expose ICs, passives, testpoints, and standalone pads."""
+    from types import SimpleNamespace
+    from fabthermsim.board_view_model import BoardViewModel
+    from fabthermsim.ipc2581 import parse_ipc2581_bytes
+    from fabthermsim.upstream_bridge import get_thermal_plugin
+
+    class _StubWxType:
+        def __init__(self, *args, **kwargs):
+            pass
+
+    fake_wx = SimpleNamespace(
+        Dialog=_StubWxType,
+        Panel=_StubWxType,
+        EVT_BUTTON=object(),
+        EVT_CHOICE=object(),
+        EVT_CHECKBOX=object(),
+        EVT_CLOSE=object(),
+        CallAfter=lambda fn, *a, **k: fn(*a, **k),
+        MessageBox=lambda *a, **k: None,
+        adv=SimpleNamespace(HyperlinkCtrl=_StubWxType),
+    )
+    monkeypatch.setitem(sys.modules, "wx", fake_wx)
+    monkeypatch.setitem(sys.modules, "wx.adv", fake_wx.adv)
+    for key in list(sys.modules):
+        if key.endswith("gui_dialogs") or key.endswith("thermal_plugin"):
+            sys.modules.pop(key, None)
+
+    xml_text = """<?xml version="1.0" encoding="UTF-8"?>
+    <IPC-2581 revision="B">
+      <Content roleRef="Owner">
+        <StepRef name="SEL_BOARD"/>
+        <DictionaryStandard units="MILLIMETER">
+          <EntryStandard id="PAD_IC"><RectCenter width="0.8" height="0.4"/></EntryStandard>
+          <EntryStandard id="PAD_R"><RectCenter width="1.0" height="1.0"/></EntryStandard>
+          <EntryStandard id="PAD_TP"><Circle diameter="1.0"/></EntryStandard>
+        </DictionaryStandard>
+      </Content>
+      <Ecad name="Design">
+        <CadHeader units="MILLIMETER"/>
+        <CadData>
+          <Layer name="Top Layer" layerFunction="CONDUCTOR" side="TOP"/>
+          <Layer name="Bottom Layer" layerFunction="CONDUCTOR" side="BOTTOM"/>
+          <Step name="SEL_BOARD" type="BOARD">
+            <Package name="SOIC2">
+              <Pin number="1" x="-1.0" y="0.0"><StandardPrimitiveRef id="PAD_IC"/></Pin>
+              <Pin number="2" x="1.0" y="0.0"><StandardPrimitiveRef id="PAD_IC"/></Pin>
+            </Package>
+            <Component refDes="U1" packageRef="SOIC2" layerRef="TOP">
+              <Location x="10.0" y="10.0"/>
+            </Component>
+            <Component refDes="R1" packageRef="RES" layerRef="BOTTOM">
+              <Location x="20.0" y="10.0"/>
+            </Component>
+            <Component refDes="TP1" packageRef="TP" layerRef="TOP">
+              <Location x="30.0" y="10.0"/>
+            </Component>
+            <LogicalNet name="VCC"><PinRef componentRef="U1" pin="1"/><PinRef componentRef="TP1" pin="1"/></LogicalNet>
+            <LogicalNet name="OUT"><PinRef componentRef="U1" pin="2"/><PinRef componentRef="R1" pin="1"/></LogicalNet>
+            <LayerFeature layerRef="Top Layer">
+              <Set padUsage="TESTPOINT">
+                <Pad><Location x="30.0" y="10.0"/><StandardPrimitiveRef id="PAD_TP"/><PinRef componentRef="TP1" pin="1"/></Pad>
+              </Set>
+              <Set net="VCC" padUsage="NONE">
+                <!-- Standalone copper pad with no PinRef and no matching Package/Pin -->
+                <Pad><Location x="35.0" y="10.0"/><StandardPrimitiveRef id="PAD_TP"/></Pad>
+                <Pad><Location x="38.0" y="10.0"/><StandardPrimitiveRef id="PAD_TP"/></Pad>
+              </Set>
+            </LayerFeature>
+            <LayerFeature layerRef="Bottom Layer">
+              <Set padUsage="TOEPRINT">
+                <Pad><Location x="20.0" y="10.0"/><StandardPrimitiveRef id="PAD_R"/><PinRef componentRef="R1" pin="1"/></Pad>
+              </Set>
+            </LayerFeature>
+          </Step>
+        </CadData>
+      </Ecad>
+    </IPC-2581>
+    """
+    doc = parse_ipc2581_bytes(xml_text.encode("utf-8"))
+    board = adapt_document_to_board(doc)
+
+    plugin = get_thermal_plugin().ThermalPlugin()
+    plugin.defaults()
+    plugin.copper_ids = list(board._copper_ids)
+    descriptors = plugin._collect_board_pad_descriptors(board)
+    names = {d["name"] for d in descriptors}
+
+    assert "U1-1 [VCC]" in names
+    assert "U1-2 [OUT]" in names
+    assert "R1-1 [OUT]" in names
+    assert "TP1-1 [VCC]" in names
+    assert "_BOARD-PAD1 [VCC]" in names
+    assert "_BOARD-PAD2 [VCC]" in names
+    assert len(descriptors) == 6
+
+    vm = BoardViewModel.from_board(board, board_pads=descriptors)
+    assert len(vm.pads) == 6
+    assert {"U1.1", "U1.2", "R1.1", "TP1.1"}.issubset({p.name for p in vm.pads})
+
+
+def test_make_lset_kicad_swig_noarg_fallback():
+    """Verify _make_lset handles KiCad SWIG LSET() that rejects Python lists."""
+    from fabthermsim.board_adapter import _make_lset
+
+    class _SwigLset:
+        def __init__(self, *args):
+            if args:
+                raise TypeError("LSET() takes no arguments")
+            self.layers = set()
+
+        def AddLayer(self, lid: int) -> None:
+            self.layers.add(int(lid))
+
+        def Contains(self, lid: int) -> bool:
+            return int(lid) in self.layers
+
+    class _FakePcb:
+        LSET = _SwigLset
+
+    lset = _make_lset(_FakePcb(), [0, 1, 31])
+    assert lset.Contains(0) and lset.Contains(1) and lset.Contains(31)
+

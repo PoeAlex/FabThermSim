@@ -402,3 +402,328 @@ def test_real_kicad_cli_export_an4867_and_esp32(tmp_path: Path):
         assert all(p.plating_status == "PLATED" for p in j2_sh)
         assert all(p.rotation_deg == pytest.approx(0.0) for p in j2_sh)
         assert all(p.drill_x_mm == pytest.approx(0.6) and p.drill_y_mm == pytest.approx(1.2) for p in j2_sh)
+
+
+def test_altium_package_pin_linking_nested_sets_and_layer_aliases():
+    """Verify Altium-style unlinked LayerFeature pads, nested Sets, TOP/Top Layer naming, and padUsage variants."""
+    xml_text = """<?xml version="1.0" encoding="UTF-8"?>
+    <IPC-2581 revision="B">
+      <Content roleRef="Owner">
+        <StepRef name="ALTIUM_BOARD"/>
+        <DictionaryStandard units="MILLIMETER">
+          <EntryStandard id="SMD_0805"><RectCenter width="1.2" height="1.4"/></EntryStandard>
+          <EntryStandard id="TP_CIR"><Circle diameter="1.0"/></EntryStandard>
+        </DictionaryStandard>
+      </Content>
+      <Ecad name="AltiumExport">
+        <CadHeader units="MILLIMETER"/>
+        <CadData>
+          <Layer name="Top Layer" layerFunction="CONDUCTOR" side="TOP"/>
+          <Layer name="DIEL1" layerFunction="DIELCORE" side="INTERNAL"/>
+          <Layer name="Bottom Layer" layerFunction="CONDUCTOR" side="BOTTOM"/>
+          <Stackup name="Stack2L">
+            <StackupLayer layerOrGroupRef="Top Layer" thickness="0.035" sequence="0"/>
+            <StackupLayer layerOrGroupRef="DIEL1" thickness="1.53" sequence="1"/>
+            <StackupLayer layerOrGroupRef="Bottom Layer" thickness="0.035" sequence="2"/>
+          </Stackup>
+          <Step name="ALTIUM_BOARD" type="BOARD">
+            <Package name="IC_2PIN">
+              <Pin number="1"><Location x="-1.0" y="0.0"/><StandardPrimitiveRef id="SMD_0805"/></Pin>
+              <Pin name="2"><Location x="1.0" y="0.0"/><StandardPrimitiveRef id="SMD_0805"/></Pin>
+            </Package>
+            <Package name="R_0805">
+              <Pin number="1"><Location x="-1.0" y="0.0"/><StandardPrimitiveRef id="SMD_0805"/></Pin>
+              <Pin number="2"><Location x="1.0" y="0.0"/><StandardPrimitiveRef id="SMD_0805"/></Pin>
+            </Package>
+            <Component refDes="U1" packageRef="IC_2PIN" layerRef="TOP" mountType="SMT">
+              <Location x="20.0" y="10.0"/>
+              <Xform rotation="90.0"/>
+            </Component>
+            <Component refDes="R1" packageRef="R_0805" layerRef="BOTTOM" mountType="SMT">
+              <Location x="30.0" y="10.0"/>
+              <Xform mirror="true"/>
+            </Component>
+            <Component refDes="TP1" packageRef="TP_PKG" layerRef="TOP" mountType="SMT">
+              <Location x="40.0" y="10.0"/>
+            </Component>
+            <LogicalNet name="VCC">
+              <PinRef componentRef="U1" pin="1"/>
+              <PinRef componentRef="R1" pin="1"/>
+              <PinRef componentRef="TP1" pin="1"/>
+            </LogicalNet>
+            <LogicalNet name="GND">
+              <PinRef componentRef="U1" pin="2"/>
+              <PinRef componentRef="R1" pin="2"/>
+            </LogicalNet>
+            <LayerFeature layerRef="Top Layer">
+              <!-- Nested Set: outer net propagates to inner Set pads without PinRef -->
+              <Set net="VCC">
+                <Set padUsage="TOEPRINT">
+                  <Pad>
+                    <Location x="20.0" y="9.0"/>
+                    <StandardPrimitiveRef id="SMD_0805"/>
+                  </Pad>
+                </Set>
+              </Set>
+              <Set padUsage="TERMINATION">
+                <Pad>
+                  <Location x="20.0" y="11.0"/>
+                  <StandardPrimitiveRef id="SMD_0805"/>
+                </Pad>
+              </Set>
+              <Set padUsage="TESTPOINT">
+                <Pad>
+                  <Location x="40.0" y="10.0"/>
+                  <StandardPrimitiveRef id="TP_CIR"/>
+                  <PinRef componentRef="TP1" pin="1"/>
+                </Pad>
+              </Set>
+            </LayerFeature>
+            <LayerFeature layerRef="bottom layer">
+              <!-- Mirrored R1 at (30, 10): pin 1 (-1,0)->(31,10), pin 2 (+1,0)->(29,10) -->
+              <Set padUsage="NONE">
+                <Pad>
+                  <Location x="31.0" y="10.0"/>
+                  <StandardPrimitiveRef id="SMD_0805"/>
+                </Pad>
+                <Pad>
+                  <Location x="29.0" y="10.0"/>
+                  <StandardPrimitiveRef id="SMD_0805"/>
+                </Pad>
+              </Set>
+            </LayerFeature>
+          </Step>
+        </CadData>
+      </Ecad>
+    </IPC-2581>
+    """
+    doc = parse_ipc2581_bytes(xml_text.encode("utf-8"))
+    assert doc.copper_layer_names() == ["Top Layer", "Bottom Layer"]
+    assert len(doc.pads) == 5
+
+    u1_1 = doc.find_pad("U1.1")[0]
+    u1_2 = doc.find_pad("U1.2")[0]
+    r1_1 = doc.find_pad("R1.1")[0]
+    r1_2 = doc.find_pad("R1.2")[0]
+    tp1_1 = doc.find_pad("TP1.1")[0]
+
+    assert u1_1.net_name == "VCC"
+    assert u1_1.layer_refs == ("Top Layer",)
+    assert u1_2.net_name == "GND"
+    assert u1_2.usage == "TERMINATION"
+    assert r1_1.net_name == "VCC"
+    assert r1_1.layer_refs == ("Bottom Layer",)
+    assert r1_2.net_name == "GND"
+    assert tp1_1.usage == "TESTPOINT"
+
+
+def test_package_pin_pad_synthesis_when_layer_feature_only_has_testpoints():
+    """Verify component pads are synthesized from Component + Package/Pin when omitted from LayerFeature."""
+    xml_text = """<?xml version="1.0" encoding="UTF-8"?>
+    <IPC-2581 revision="B">
+      <Content roleRef="Owner">
+        <StepRef name="SYNTH_BOARD"/>
+        <DictionaryStandard units="MILLIMETER">
+          <EntryStandard id="SMD_PAD"><RectCenter width="1.0" height="0.6"/></EntryStandard>
+          <EntryStandard id="TH_PAD"><Circle diameter="1.6"/></EntryStandard>
+          <EntryStandard id="TP_PAD"><Circle diameter="1.0"/></EntryStandard>
+        </DictionaryStandard>
+      </Content>
+      <Ecad name="ECAD">
+        <CadHeader units="MILLIMETER"/>
+        <CadData>
+          <Layer name="Top Layer" layerFunction="CONDUCTOR" side="TOP"/>
+          <Layer name="Bottom Layer" layerFunction="CONDUCTOR" side="BOTTOM"/>
+          <Step name="SYNTH_BOARD" type="BOARD">
+            <PadStackDef name="PS_TH">
+              <PadstackHoleDef name="H1" diameter="0.8" platingStatus="PLATED"/>
+              <PadstackPadDef layerRef="TOP" padUse="REGULAR"><StandardPrimitiveRef id="TH_PAD"/></PadstackPadDef>
+              <PadstackPadDef layerRef="BOTTOM" padUse="REGULAR"><StandardPrimitiveRef id="TH_PAD"/></PadstackPadDef>
+            </PadStackDef>
+            <Package name="MIXED_2">
+              <Pin number="1" x="-2.0" y="0.0"><StandardPrimitiveRef id="SMD_PAD"/></Pin>
+              <Pin name="2" padstackDefRef="PS_TH"><Location x="2.0" y="0.0"/></Pin>
+            </Package>
+            <Component refDes="U1" packageRef="MIXED_2" layerRef="TOP">
+              <Location x="25.0" y="15.0"/>
+            </Component>
+            <Component refDes="TP1" packageRef="TP_ONLY" layerRef="TOP">
+              <Location x="5.0" y="5.0"/>
+            </Component>
+            <LogicalNet name="VIN"><PinRef componentRef="U1" pin="1"/><PinRef componentRef="TP1" pin="1"/></LogicalNet>
+            <LogicalNet name="GND"><PinRef componentRef="U1" pin="2"/></LogicalNet>
+            <LayerFeature layerRef="Top Layer">
+              <Set padUsage="TESTPOINT">
+                <Pad>
+                  <Location x="5.0" y="5.0"/>
+                  <StandardPrimitiveRef id="TP_PAD"/>
+                  <PinRef componentRef="TP1" pin="1"/>
+                </Pad>
+              </Set>
+            </LayerFeature>
+          </Step>
+        </CadData>
+      </Ecad>
+    </IPC-2581>
+    """
+    doc = parse_ipc2581_bytes(xml_text.encode("utf-8"))
+    assert len(doc.pads) == 3
+
+    p1 = doc.find_pad("U1.1")[0]
+    p2 = doc.find_pad("U1.2")[0]
+    tp = doc.find_pad("TP1.1")[0]
+
+    assert p1.x_mm == pytest.approx(23.0)
+    assert p1.y_mm == pytest.approx(15.0)
+    assert p1.net_name == "VIN"
+    assert p1.layer_refs == ("Top Layer",)
+
+    assert p2.x_mm == pytest.approx(27.0)
+    assert p2.y_mm == pytest.approx(15.0)
+    assert p2.net_name == "GND"
+    assert p2.plating_status == "PLATED"
+    assert p2.drill_x_mm == pytest.approx(0.8)
+    assert p2.layer_refs == ("Top Layer", "Bottom Layer")
+    assert tp.usage == "TESTPOINT"
+
+
+def test_allegro_padstack_and_rev_c_padstack_instance_and_phynetpoint():
+    """Verify Allegro <PadStack>, Rev C <PadstackDef>/<PadstackInstance>, and <PhyNetPoint> linkage."""
+    xml_text = """<?xml version="1.0" encoding="UTF-8"?>
+    <IPC-2581 revision="C">
+      <Content roleRef="Owner">
+        <StepRef name="MIXED_DIALECTS"/>
+        <DictionaryStandard units="MILLIMETER">
+          <EntryStandard id="PTH_CIR"><Circle diameter="1.8"/></EntryStandard>
+          <EntryStandard id="ANTI_CIR"><Circle diameter="2.4"/></EntryStandard>
+          <EntryStandard id="SMD_RECT"><RectCenter width="1.2" height="0.6"/></EntryStandard>
+          <EntryStandard id="VIA_CIR"><Circle diameter="0.6"/></EntryStandard>
+        </DictionaryStandard>
+      </Content>
+      <Ecad name="Design">
+        <CadHeader units="MILLIMETER"/>
+        <CadData>
+          <Layer name="L1" layerFunction="CONDUCTOR" side="TOP"/>
+          <Layer name="In1" layerFunction="PLANE" polarity="NEGATIVE" side="INTERNAL"/>
+          <Layer name="L4" layerFunction="CONDUCTOR" side="BOTTOM"/>
+          <Stackup name="S4">
+            <StackupLayer layerOrGroupRef="L1" thickness="0.035" sequence="0"/>
+            <StackupLayer layerOrGroupRef="In1" thickness="0.035" sequence="1"/>
+            <StackupLayer layerOrGroupRef="L4" thickness="0.035" sequence="2"/>
+          </Stackup>
+          <Step name="MIXED_DIALECTS" type="BOARD">
+            <Component refDes="J1" packageRef="HDR1" layerRef="L1" mountType="THMT">
+              <Location x="10.0" y="10.0"/>
+            </Component>
+            <Component refDes="U2" packageRef="QFN2" layerRef="L1" mountType="SMT">
+              <Location x="20.0" y="15.0"/>
+            </Component>
+            <!-- Allegro-style placed <PadStack> under <Step> -->
+            <PadStack name="J1_P1_PS" net="VBUS">
+              <Location x="10.0" y="10.0"/>
+              <PinRef componentRef="J1" pin="1"/>
+              <LayerHole diameter="0.9" platingStatus="PLATED">
+                <Span fromLayer="TOP" toLayer="BOTTOM"/>
+              </LayerHole>
+              <LayerPad layerRef="TOP" padUse="REGULAR"><StandardPrimitiveRef id="PTH_CIR"/></LayerPad>
+              <LayerPad layerRef="In1" padUse="ANTIPAD"><StandardPrimitiveRef id="ANTI_CIR"/></LayerPad>
+              <LayerPad layerRef="BOTTOM" padUse="REGULAR"><StandardPrimitiveRef id="PTH_CIR"/></LayerPad>
+            </PadStack>
+            <!-- Allegro-style via <PadStack> -->
+            <PadStack name="VIA_PS_1" net="GND" padUsage="VIA">
+              <Location x="15.0" y="15.0"/>
+              <LayerHole diameter="0.3" platingStatus="VIA"/>
+              <LayerPad layerRef="L1" padUse="VIA"><StandardPrimitiveRef id="VIA_CIR"/></LayerPad>
+              <LayerPad layerRef="L4" padUse="VIA"><StandardPrimitiveRef id="VIA_CIR"/></LayerPad>
+            </PadStack>
+            <!-- Rev C lowercase <PadstackDef> + <PadstackInstance> -->
+            <PadstackDef name="PS_U2_SMD">
+              <PadstackPadDef layerRef="L1" padUse="TOEPRINT"><StandardPrimitiveRef id="SMD_RECT"/></PadstackPadDef>
+            </PadstackDef>
+            <PadstackInstance padstackDefRef="PS_U2_SMD" net="SCL" padUsage="TOEPRINT">
+              <Location x="19.0" y="15.0"/>
+              <PinRef componentRef="U2" pin="1"/>
+            </PadstackInstance>
+            <!-- PhyNetPoint linking unreferenced LayerFeature pad to U2.2 + net SDA -->
+            <PhyNetGroup name="BUS">
+              <PhyNet name="SDA">
+                <PhyNetPoint layerRef="L1" x="21.0" y="15.0" componentRef="U2" pin="2"/>
+              </PhyNet>
+            </PhyNetGroup>
+            <LayerFeature layerRef="L1">
+              <Set>
+                <Pad>
+                  <Location x="21.0" y="15.0"/>
+                  <StandardPrimitiveRef id="SMD_RECT"/>
+                </Pad>
+              </Set>
+            </LayerFeature>
+          </Step>
+        </CadData>
+      </Ecad>
+    </IPC-2581>
+    """
+    doc = parse_ipc2581_bytes(xml_text.encode("utf-8"))
+    assert len(doc.vias) == 1
+    assert doc.vias[0].net_name == "GND"
+    assert doc.vias[0].outer_diameter_mm == pytest.approx(0.6)
+
+    j1_1 = doc.find_pad("J1.1")
+    assert len(j1_1) == 1
+    assert j1_1[0].net_name == "VBUS"
+    assert j1_1[0].plating_status == "PLATED"
+    assert j1_1[0].drill_x_mm == pytest.approx(0.9)
+    assert j1_1[0].layer_refs == ("L1", "In1", "L4")
+
+    u2_1 = doc.find_pad("U2.1")
+    u2_2 = doc.find_pad("U2.2")
+    assert len(u2_1) == 1 and u2_1[0].net_name == "SCL"
+    assert len(u2_2) == 1 and u2_2[0].net_name == "SDA"
+    assert len(doc.pads) == 3
+
+
+def test_altium_unreferenced_tht_pads_duplicated_across_layers():
+    """Verify unreferenced THT pads emitted on Top & Bottom without <Hole> link and consolidate cleanly."""
+    xml_text = """<?xml version="1.0" encoding="UTF-8"?>
+    <IPC-2581 revision="B">
+      <Content roleRef="Owner">
+        <StepRef name="PCB"/>
+        <DictionaryStandard units="MILLIMETER">
+          <EntryStandard id="C_TH"><Circle diameter="1.7"/></EntryStandard>
+        </DictionaryStandard>
+      </Content>
+      <Ecad name="E">
+        <CadHeader units="MILLIMETER"/>
+        <CadData>
+          <Layer name="Top Layer" layerFunction="SIGNAL" side="TOP"/>
+          <Layer name="Core" layerFunction="DIELCORE" side="INTERNAL"/>
+          <Layer name="Bottom Layer" layerFunction="SIGNAL" side="BOTTOM"/>
+          <Step name="PCB" type="BOARD">
+            <Package name="HDR2">
+              <Pin number="1"><Location x="0" y="0"/></Pin>
+              <Pin number="2"><Location x="2.54" y="0"/></Pin>
+            </Package>
+            <Component refDes="J3" packageRef="HDR2" layerRef="TOP"><Location x="5" y="30"/></Component>
+            <LogicalNet name="+3V3"><PinRef componentRef="J3" pin="1"/></LogicalNet>
+            <LogicalNet name="GND"><PinRef componentRef="J3" pin="2"/></LogicalNet>
+            <LayerFeature layerRef="Top Layer">
+              <Set><Pad><Location x="5" y="30"/><StandardPrimitiveRef id="C_TH"/></Pad><Pad><Location x="7.54" y="30"/><StandardPrimitiveRef id="C_TH"/></Pad></Set>
+            </LayerFeature>
+            <LayerFeature layerRef="BOTTOM LAYER">
+              <Set><Pad><Location x="5" y="30"/><StandardPrimitiveRef id="C_TH"/></Pad><Pad><Location x="7.54" y="30"/><StandardPrimitiveRef id="C_TH"/></Pad></Set>
+            </LayerFeature>
+          </Step>
+        </CadData>
+      </Ecad>
+    </IPC-2581>
+    """
+    doc = parse_ipc2581_bytes(xml_text.encode("utf-8"))
+    assert len(doc.pads) == 2
+    j3_1 = doc.find_pad("J3.1")[0]
+    j3_2 = doc.find_pad("J3.2")[0]
+    assert j3_1.net_name == "+3V3"
+    assert j3_2.net_name == "GND"
+    assert j3_1.layer_refs == ("Top Layer", "Bottom Layer")
+    assert j3_2.layer_refs == ("Top Layer", "Bottom Layer")
+
+

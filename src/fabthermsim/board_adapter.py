@@ -31,7 +31,30 @@ from .ipc2581.models import (
 
 def _active_pcbnew():
     """Return the active ``pcbnew`` module (real KiCad or compatibility shim)."""
-    return pcbnew_shim.ensure_pcbnew_shim()
+    pcb = pcbnew_shim.ensure_pcbnew_shim()
+    if getattr(pcb, "EDA_RECT", None) is None:
+        return pcbnew_shim
+    return pcb
+
+
+def _make_netinfo(pcb: Any, net_name: str, net_code: int) -> Any:
+    """Construct a ``NETINFO_ITEM`` compatible with both the shim and KiCad SWIG."""
+    try:
+        return pcb.NETINFO_ITEM(net_name, net_code)
+    except TypeError:
+        return pcbnew_shim.NETINFO_ITEM(net_name, net_code)
+
+
+def _make_lset(pcb: Any, layer_ids: Iterable[int]) -> Any:
+    """Construct a ``pcbnew.LSET`` compatible with both the shim and KiCad SWIG."""
+    ids = [int(lid) for lid in layer_ids]
+    try:
+        return pcb.LSET(ids)
+    except TypeError:
+        lset = pcb.LSET()
+        for lid in ids:
+            lset.AddLayer(lid)
+        return lset
 
 
 def _mm_to_iu(val_mm: float) -> int:
@@ -256,7 +279,7 @@ class PCB_TRACK:
         self._layer = int(layer_id)
         self._net_name = str(net_name or "")
         self._net_code = int(net_code)
-        self._net = pcb.NETINFO_ITEM(self._net_name, self._net_code)
+        self._net = _make_netinfo(pcb, self._net_name, self._net_code)
 
         half_w = (self._width + 1) // 2
         x0 = min(int(start_iu.x), int(end_iu.x)) - half_w
@@ -312,7 +335,7 @@ class PCB_ARC:
         self._layer = int(layer_id)
         self._net_name = str(net_name or "")
         self._net_code = int(net_code)
-        self._net = pcb.NETINFO_ITEM(self._net_name, self._net_code)
+        self._net = _make_netinfo(pcb, self._net_name, self._net_code)
 
         if bbox is not None:
             self._bbox = bbox
@@ -370,11 +393,11 @@ class PCB_VIA:
         self._drill = max(0, int(drill_iu))
         self._default_width = max(self._drill, int(default_width_iu))
         self._layers = list(layer_ids)
-        self._layer_set = pcb.LSET(self._layers)
+        self._layer_set = _make_lset(pcb, self._layers)
         self._per_layer_widths = dict(per_layer_widths_iu or {})
         self._net_name = str(net_name or "")
         self._net_code = int(net_code)
-        self._net = pcb.NETINFO_ITEM(self._net_name, self._net_code)
+        self._net = _make_netinfo(pcb, self._net_name, self._net_code)
 
         max_w = max([self._default_width] + list(self._per_layer_widths.values()))
         half_w = (max_w + 1) // 2
@@ -434,6 +457,7 @@ class PAD:
         primary_layer_id: int,
         net_code: int = 0,
         layer_id_to_name: Optional[Dict[int, str]] = None,
+        pad_number_override: Optional[str] = None,
     ) -> None:
         pcb = _active_pcbnew()
         self._model = pad_model
@@ -442,15 +466,20 @@ class PAD:
         self._primary_layer = int(primary_layer_id)
         self._net_name = str(pad_model.net_name or "")
         self._net_code = int(net_code)
-        self._net = pcb.NETINFO_ITEM(self._net_name, self._net_code)
+        self._net = _make_netinfo(pcb, self._net_name, self._net_code)
         self._selected = False
         self._layer_id_to_name = dict(layer_id_to_name or {})
+        self._pad_number = (
+            str(pad_number_override)
+            if pad_number_override is not None
+            else str(pad_model.pin or "")
+        )
 
         self._pos = pcb.VECTOR2I(_x_iu(pad_model.x_mm), _y_iu(pad_model.y_mm))
         self._shape_pos = self._compute_shape_pos(pad_model.primitive)
         self._attribute = self._resolve_attribute(pcb, pad_model)
-        self._layer_set = pcb.LSET(
-            [] if self._attribute == pcb.PAD_ATTRIB_NPTH else self._layer_ids
+        self._layer_set = _make_lset(
+            pcb, [] if self._attribute == pcb.PAD_ATTRIB_NPTH else self._layer_ids
         )
         self._drill_size = pcb.VECTOR2I(
             _mm_to_iu(pad_model.drill_x_mm),
@@ -598,7 +627,7 @@ class PAD:
         )
 
     def GetNumber(self) -> str:
-        return str(self._model.pin or "")
+        return self._pad_number
 
     def GetPosition(self) -> Any:
         return self._pos
@@ -769,12 +798,12 @@ class ZONE:
     ) -> None:
         pcb = _active_pcbnew()
         self._layer = int(layer_id)
-        self._layer_set = pcb.LSET([self._layer])
+        self._layer_set = _make_lset(pcb, [self._layer])
         self._poly_set = poly_set
         self._bbox = bbox
         self._net_name = str(net_name or "")
         self._net_code = int(net_code)
-        self._net = pcb.NETINFO_ITEM(self._net_name, self._net_code)
+        self._net = _make_netinfo(pcb, self._net_name, self._net_code)
         self._priority = int(priority)
 
     def GetLayer(self) -> int:
@@ -892,11 +921,26 @@ def _assign_copper_layer_ids(
         name_to_id[layer.name.upper()] = lid
 
     # Canonical aliases if IPC-2581 used non-KiCad layer names (e.g., TOP/BOTTOM)
-    name_to_id.setdefault("F.Cu", copper_ids[0])
-    name_to_id.setdefault("F.CU", copper_ids[0])
+    top_lid = copper_ids[0]
+    bot_lid = copper_ids[-1]
+    for idx, layer in enumerate(copper_layers):
+        if (layer.side or "").strip().upper() == "TOP":
+            top_lid = copper_ids[idx]
+            break
+    for idx in range(len(copper_layers) - 1, -1, -1):
+        if (copper_layers[idx].side or "").strip().upper() == "BOTTOM":
+            bot_lid = copper_ids[idx]
+            break
+
+    name_to_id.setdefault("F.Cu", top_lid)
+    name_to_id.setdefault("F.CU", top_lid)
+    name_to_id.setdefault("TOP", top_lid)
+    name_to_id.setdefault("TOP LAYER", top_lid)
     if len(copper_ids) >= 2:
-        name_to_id.setdefault("B.Cu", copper_ids[-1])
-        name_to_id.setdefault("B.CU", copper_ids[-1])
+        name_to_id.setdefault("B.Cu", bot_lid)
+        name_to_id.setdefault("B.CU", bot_lid)
+        name_to_id.setdefault("BOTTOM", bot_lid)
+        name_to_id.setdefault("BOTTOM LAYER", bot_lid)
     for idx in range(1, max(0, len(copper_ids) - 1)):
         alias = f"In{idx}.Cu"
         name_to_id.setdefault(alias, copper_ids[idx])
@@ -1155,18 +1199,20 @@ class IPC2581Board:
         stackup_override: Optional[Dict[str, Any]] = None,
     ) -> None:
         pcb = _active_pcbnew()
+        layer_pcb = pcbnew_shim.ensure_pcbnew_shim()
         self.document = document
         self._filename = str(document.source_path or "")
 
-        # 1. Copper layer IDs & name maps
+        # 1. Copper layer IDs & name maps (use active pcbnew layer constants so
+        # real KiCad 10 B_Cu=2 / In1_Cu=4 match upstream stackup/geometry modules)
         copper_ids, name_to_id, id_to_name = _assign_copper_layer_ids(
-            document.stackup.copper_layers, pcb
+            document.stackup.copper_layers, layer_pcb
         )
         self._copper_ids = copper_ids
         self._name_to_id = name_to_id
         self._id_to_name = dict(id_to_name)
 
-        eco1_id = int(getattr(pcb, "Eco1_User", pcbnew_shim.Eco1_User))
+        eco1_id = int(getattr(layer_pcb, "Eco1_User", pcbnew_shim.Eco1_User))
         self._eco1_id = eco1_id
         self._id_to_name[eco1_id] = "User.Eco1"
         self._name_to_id["User.Eco1"] = eco1_id
@@ -1176,7 +1222,7 @@ class IPC2581Board:
 
         # Provide _layer_names so any fallback dict inspection also works
         self._layer_names = dict(self._id_to_name)
-        self._enabled_layers = pcb.LSET(list(copper_ids))
+        self._enabled_layers = _make_lset(pcb, list(copper_ids))
 
         # 2. Deterministic net codes (0 reserved for unconnected "")
         net_codes: Dict[str, int] = {"": 0}
@@ -1208,14 +1254,17 @@ class IPC2581Board:
         # Map each copper layer index -> (lid, name, is_negative)
         layer_pol_map: Dict[str, bool] = {}
         for cl in document.stackup.copper_layers:
-            layer_pol_map[cl.name] = (cl.polarity or "POSITIVE").upper() == "NEGATIVE"
+            is_neg = (cl.polarity or "POSITIVE").upper() == "NEGATIVE"
+            layer_pol_map[cl.name] = is_neg
+            layer_pol_map[cl.name.upper()] = is_neg
         for lname, ldef in document.layers.items():
-            if lname not in layer_pol_map:
-                layer_pol_map[lname] = (ldef.polarity or "POSITIVE").upper() == "NEGATIVE"
+            is_neg = (ldef.polarity or "POSITIVE").upper() == "NEGATIVE"
+            layer_pol_map.setdefault(lname, is_neg)
+            layer_pol_map.setdefault(lname.upper(), is_neg)
 
         for lid in copper_ids:
             lname = id_to_name[lid]
-            is_neg_layer = layer_pol_map.get(lname, False)
+            is_neg_layer = layer_pol_map.get(lname, layer_pol_map.get(lname.upper(), False))
             layer_zones, pos_traces, pos_arcs = _build_zones_for_layer(
                 pcb, lid, lname, is_neg_layer, document, net_codes
             )
@@ -1290,7 +1339,11 @@ class IPC2581Board:
         for refdes, comp in document.components.items():
             comp_lid = self._resolve_layer_id(comp.layer_ref)
             if comp_lid is None:
-                comp_lid = copper_ids[0]
+                comp_lid = (
+                    copper_ids[-1]
+                    if (comp.mirror and len(copper_ids) >= 2)
+                    else copper_ids[0]
+                )
             fp = FOOTPRINT(
                 refdes=comp.refdes or refdes,
                 value=comp.value,
@@ -1302,20 +1355,44 @@ class IPC2581Board:
             self._footprints.append(fp)
 
         orphan_fp: Optional[FOOTPRINT] = None
+        orphan_pad_counter = 0
         for pad in document.pads:
             # Skip any pad marked as VIA usage with no component ref (already in vias)
             if not pad.component_ref and (pad.usage or "").upper() == "VIA":
                 continue
-            # Negative-polarity pads act as anti-pad clearances, not conductive pads
-            layer_pol = any(layer_pol_map.get(lr, False) for lr in pad.layer_refs)
+            # Negative-polarity pads (or positive pads on negative planes) act as
+            # anti-pad clearances rather than conductive pads on those layers.
             pad_pol = (pad.polarity or "POSITIVE").upper()
-            if (not layer_pol and pad_pol == "NEGATIVE") or (layer_pol and pad_pol != "NEGATIVE"):
-                continue
+            if pad.layer_refs:
+                active_layer_refs = [
+                    lr
+                    for lr in pad.layer_refs
+                    if (
+                        (
+                            layer_pol_map.get(lr, layer_pol_map.get(lr.upper(), False))
+                            and pad_pol == "NEGATIVE"
+                        )
+                        or (
+                            not layer_pol_map.get(lr, layer_pol_map.get(lr.upper(), False))
+                            and pad_pol != "NEGATIVE"
+                        )
+                    )
+                ]
+                if not active_layer_refs:
+                    continue
+            else:
+                if pad_pol == "NEGATIVE":
+                    continue
+                active_layer_refs = []
 
             if pad.component_ref:
                 parent_fp = fp_map.get(pad.component_ref)
                 if parent_fp is None:
-                    comp_lid = self._resolve_layer_id(pad.layer_refs[0]) if pad.layer_refs else copper_ids[0]
+                    comp_lid = (
+                        self._resolve_layer_id(active_layer_refs[0])
+                        if active_layer_refs
+                        else copper_ids[0]
+                    )
                     parent_fp = FOOTPRINT(
                         refdes=pad.component_ref,
                         layer_id=comp_lid if comp_lid is not None else copper_ids[0],
@@ -1323,15 +1400,21 @@ class IPC2581Board:
                     )
                     fp_map[pad.component_ref] = parent_fp
                     self._footprints.append(parent_fp)
+                pad_num_override = None
             else:
                 if orphan_fp is None:
                     orphan_fp = FOOTPRINT(refdes="_BOARD", layer_id=copper_ids[0])
                     self._footprints.append(orphan_fp)
                 parent_fp = orphan_fp
+                if pad.pin:
+                    pad_num_override = None
+                else:
+                    orphan_pad_counter += 1
+                    pad_num_override = f"PAD{orphan_pad_counter}"
 
             pad_lids = [
                 lid
-                for lr in pad.layer_refs
+                for lr in active_layer_refs
                 for lid in [self._resolve_layer_id(lr)]
                 if lid is not None and lid in id_to_name
             ]
@@ -1341,7 +1424,20 @@ class IPC2581Board:
                 or pad.drill_y_mm > 0.0
             )
             if not pad_lids and is_pth and (pad.plating_status or "").upper() != "NONPLATED":
-                pad_lids = list(copper_ids)
+                pad_lids = [
+                    lid
+                    for lid in copper_ids
+                    if (
+                        (
+                            layer_pol_map.get(id_to_name[lid], False)
+                            and pad_pol == "NEGATIVE"
+                        )
+                        or (
+                            not layer_pol_map.get(id_to_name[lid], False)
+                            and pad_pol != "NEGATIVE"
+                        )
+                    )
+                ] or list(copper_ids)
             if not pad_lids:
                 pad_lids = [parent_fp.GetLayer()]
 
@@ -1350,7 +1446,7 @@ class IPC2581Board:
             pad_lids = sorted(set(pad_lids), key=lambda x: lid_order.get(x, x))
             primary_lid = (
                 copper_ids[0]
-                if (is_pth and len(pad_lids) > 1)
+                if (is_pth and len(pad_lids) > 1 and copper_ids[0] in pad_lids)
                 else pad_lids[0]
             )
 
@@ -1362,6 +1458,7 @@ class IPC2581Board:
                     primary_layer_id=primary_lid,
                     net_code=net_codes.get(pad.net_name, 0),
                     layer_id_to_name=id_to_name,
+                    pad_number_override=pad_num_override,
                 )
             )
 
