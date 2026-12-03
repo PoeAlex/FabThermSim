@@ -28,9 +28,12 @@ def _load_packager_module():
 
 
 def test_read_project_and_upstream_versions() -> None:
+    import fabthermsim
+
     mod = _load_packager_module()
     version = mod.read_project_version(REPO_ROOT / "pyproject.toml")
-    assert version == "0.1.1"
+    assert version == "0.1.2"
+    assert fabthermsim.__version__ == version
     upstream_ver = mod.read_upstream_version(REPO_ROOT / "upstream" / "KiCad_Thermal_Sim")
     assert upstream_ver != "unknown"
     assert "." in upstream_ver
@@ -102,11 +105,11 @@ def test_build_release_zip_minimal_runtime_layout_and_checksum(tmp_path: Path) -
         for rel in expected_entries:
             assert f"{top}/{rel}" in names, f"Missing expected entry: {rel}"
 
-        # Prebuilt native library must be included if present in workspace
+        # Prebuilt native libraries must be included if present in workspace
         native_bin_dir = REPO_ROOT / "upstream" / "KiCad_Thermal_Sim" / "native" / "bin"
         if native_bin_dir.is_dir():
             for bin_file in native_bin_dir.iterdir():
-                if bin_file.is_file():
+                if bin_file.is_file() and bin_file.suffix.lower() in {".dll", ".so", ".dylib"}:
                     rel_bin = f"engine/KiCad_Thermal_Sim/native/bin/{bin_file.name}"
                     assert f"{top}/{rel_bin}" in names
                     assert rel_bin in summary["metadata"]["native_binaries_included"]
@@ -148,10 +151,15 @@ def test_build_release_zip_minimal_runtime_layout_and_checksum(tmp_path: Path) -
             assert not name.endswith("CMakeLists.txt")
             assert not name.endswith("thermalsim_core.cpp")
 
-        # End-user README must not contain developer/git instructions
+        # End-user README must document universal native acceleration & must not contain developer/git instructions
         readme_text = zf.read(f"{top}/README.md").decode("utf-8")
         assert "FabThermSim.py" in readme_text
         assert "python3 FabThermSim.py inspect" in readme_text
+        assert "sync-info" in readme_text
+        assert "Native C++/OpenMP v4" in readme_text
+        assert "thermalsim_core.dll" in readme_text
+        assert "libthermalsim_core.so" in readme_text
+        assert "libthermalsim_core.dylib" in readme_text
         assert "--heatsink-side" in readme_text
         assert "pip install -r requirements.txt" in readme_text
         for dev_term in ("git clone", "sync_upstream", "pytest", "submodule"):
@@ -355,3 +363,48 @@ def test_fabthermsim_launcher_direct_gui_and_cli_dispatch(
     monkeypatch.setattr("builtins.input", lambda msg="": prompted.append(msg) or "")
     assert launcher.main([]) == 1
     assert prompted == ["Press Enter to exit..."]
+
+
+def test_build_release_zip_native_bin_dir_cli_and_filtering(tmp_path: Path) -> None:
+    import pytest
+
+    mod = _load_packager_module()
+    staging = tmp_path / "native_staging"
+    staging.mkdir()
+    (staging / "thermalsim_core.dll").write_bytes(b"MZ-fake-dll")
+    (staging / "libthermalsim_core.so").write_bytes(b"\x7fELF-fake-so")
+    (staging / "libthermalsim_core.dylib").write_bytes(b"\xca\xfe\xba\xbe-fake-dylib")
+    # Non-distributable files in staging dir must be ignored
+    (staging / "thermalsim_core.pdb").write_bytes(b"pdb")
+    (staging / "thermalsim_core.cpp").write_text("// cpp\n", encoding="utf-8")
+
+    out_dir = tmp_path / "out"
+    rc = mod.main([
+        "--repo-root",
+        str(REPO_ROOT),
+        "--output-dir",
+        str(out_dir),
+        "--version",
+        "9.8.7",
+        "--native-bin-dir",
+        str(staging),
+    ])
+    assert rc == 0
+
+    zip_path = out_dir / "FabThermSim-v9.8.7.zip"
+    assert zip_path.is_file()
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        names = set(zf.namelist())
+        top = "FabThermSim-v9.8.7"
+        assert zf.read(f"{top}/engine/KiCad_Thermal_Sim/native/bin/thermalsim_core.dll") == b"MZ-fake-dll"
+        assert zf.read(f"{top}/engine/KiCad_Thermal_Sim/native/bin/libthermalsim_core.so") == b"\x7fELF-fake-so"
+        assert zf.read(f"{top}/engine/KiCad_Thermal_Sim/native/bin/libthermalsim_core.dylib") == b"\xca\xfe\xba\xbe-fake-dylib"
+        assert f"{top}/engine/KiCad_Thermal_Sim/native/bin/thermalsim_core.pdb" not in names
+        assert f"{top}/engine/KiCad_Thermal_Sim/native/bin/thermalsim_core.cpp" not in names
+
+    with pytest.raises(FileNotFoundError):
+        mod.build_release_zip(
+            repo_root=REPO_ROOT,
+            output_dir=out_dir,
+            native_bin_dir=tmp_path / "does_not_exist",
+        )

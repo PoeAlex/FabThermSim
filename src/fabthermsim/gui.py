@@ -183,6 +183,51 @@ class StandaloneThermalController:
         self.selection_state: Optional[BoardSelectionState] = None
         self.host_window: Optional[Any] = None
 
+    def get_engine_status(self) -> Dict[str, Any]:
+        """Return active compute engine capability flags and human-readable status label."""
+        info: Dict[str, Any] = {}
+        try:
+            info = upstream_bridge.get_upstream_info() or {}
+        except Exception:
+            info = {}
+        caps = info.get("capabilities") if isinstance(info, dict) else {}
+        if not isinstance(caps, dict):
+            caps = {}
+
+        has_native_core = bool(caps.get("has_native_core", False))
+        has_native_mg = bool(caps.get("has_native_mg", False))
+        has_native_compact = bool(caps.get("has_native_compact", False))
+        has_native_pcg = bool(caps.get("has_native_pcg", False))
+        raw_ver = caps.get("native_core_version")
+        native_core_version: Optional[int]
+        try:
+            native_core_version = int(raw_ver) if raw_ver is not None else None
+        except (TypeError, ValueError):
+            native_core_version = None
+
+        if has_native_core:
+            ver = native_core_version
+            if ver is None:
+                if has_native_pcg:
+                    ver = 4
+                elif has_native_compact:
+                    ver = 3
+                elif has_native_mg:
+                    ver = 2
+            ver_txt = f" v{ver}" if ver is not None else ""
+            label = f"Engine: Native C++/OpenMP{ver_txt} (multi-core)"
+        else:
+            label = "Engine: NumPy/SciPy fallback (single-core \u2014 native core unavailable)"
+
+        return {
+            "has_native_core": has_native_core,
+            "native_core_version": native_core_version,
+            "has_native_mg": has_native_mg,
+            "has_native_compact": has_native_compact,
+            "has_native_pcg": has_native_pcg,
+            "label": label,
+        }
+
     def _clear_plugin_caches(self) -> None:
         """Reset upstream solver/geometry caches when board or heatsink changes."""
         for attr in ("operator_cache", "factorization_cache", "electrical_cache"):
@@ -940,9 +985,13 @@ def create_main_frame_class(wx: Any) -> type:
                 self.controller.plugin.host_window = self
             self._build_menu()
             self._build_ui()
+            engine_status = self.controller.get_engine_status()
             try:
                 self.CreateStatusBar()
-                self.SetStatusText("Ready - open an IPC-2581 (.xml, .cvg, .zip) file to begin.")
+                self.SetStatusText(
+                    "Ready - open an IPC-2581 (.xml, .cvg, .zip) file to begin. "
+                    f"| {engine_status['label']}"
+                )
             except Exception:
                 pass
             self.Bind(wx.EVT_CLOSE, self._on_close)
@@ -1000,6 +1049,16 @@ def create_main_frame_class(wx: Any) -> type:
             summary_box.Add(self.lbl_dimensions, 0, wx.EXPAND | wx.ALL, 6)
             self.lbl_counts = wx.StaticText(summary_parent, label="")
             summary_box.Add(self.lbl_counts, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
+            self.lbl_engine_status = wx.StaticText(summary_parent, label="")
+            try:
+                eng_font = self.lbl_engine_status.GetFont()
+                eng_font.SetWeight(wx.FONTWEIGHT_BOLD)
+                self.lbl_engine_status.SetFont(eng_font)
+            except Exception:
+                pass
+            summary_box.Add(
+                self.lbl_engine_status, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 6
+            )
             sel_row = wx.BoxSizer(wx.HORIZONTAL)
             self.lbl_selected_pads = wx.StaticText(
                 summary_parent,
@@ -1104,8 +1163,28 @@ def create_main_frame_class(wx: Any) -> type:
                 f"Selected on board ({len(descs)}): {preview}"
             )
 
+        def _refresh_engine_status(self) -> Dict[str, Any]:
+            """Update the compute engine status label and styling."""
+            status = self.controller.get_engine_status()
+            if hasattr(self, "lbl_engine_status"):
+                self.lbl_engine_status.SetLabel(status["label"])
+                if hasattr(self.lbl_engine_status, "SetForegroundColour") and hasattr(
+                    wx, "Colour"
+                ):
+                    try:
+                        colour = (
+                            wx.Colour(20, 115, 45)
+                            if status["has_native_core"]
+                            else wx.Colour(180, 90, 0)
+                        )
+                        self.lbl_engine_status.SetForegroundColour(colour)
+                    except Exception:
+                        pass
+            return status
+
         def refresh_summary(self, fit_board: bool = True) -> None:
             """Update all labels, 2D viewer, and button states from controller state."""
+            engine_status = self._refresh_engine_status()
             summary = self.controller.board_summary
             has_board = bool(summary)
             self.btn_heatsink.Enable(has_board)
@@ -1178,7 +1257,7 @@ def create_main_frame_class(wx: Any) -> type:
                     f"Loaded {summary.get('board_name', '')} "
                     f"({summary.get('layer_count', 0)} layers, "
                     f"{summary.get('pad_count', 0)} pads, "
-                    f"Heatsink: {side_lbl})"
+                    f"Heatsink: {side_lbl}) | {engine_status['label']}"
                 )
             except Exception:
                 pass
@@ -1298,12 +1377,12 @@ def create_main_frame_class(wx: Any) -> type:
         def _on_about(self, event: Any) -> None:
             _ = event
             info = upstream_bridge.get_upstream_info()
-            caps = info.get("capabilities", {})
+            engine = self.controller.get_engine_status()
             msg = (
                 f"FabThermSim (Standalone IPC-2581 PCB Thermal & DC Simulator)\n"
                 f"Upstream ThermalSim: v{info.get('plugin_version')} "
                 f"(commit {info.get('git_commit') or 'n/a'})\n"
-                f"Native C++/OpenMP v4: {caps.get('has_native_pcg', False)}\n"
+                f"{engine['label']}\n"
                 f"pcbnew shim active: {info.get('pcbnew_shim_active', True)}"
             )
             wx.MessageBox(msg, "About FabThermSim")

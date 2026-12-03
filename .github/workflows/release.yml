@@ -1,0 +1,319 @@
+name: Build & Package Universal Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      create_draft_release:
+        description: "Create or update a GitHub Draft Release with the universal ZIP"
+        required: false
+        type: boolean
+        default: false
+      version:
+        description: "Optional version override (leave empty to use tag or pyproject.toml)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-native:
+    name: Build Native Core (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            os: ubuntu-latest
+            binary: libthermalsim_core.so
+          - platform: windows
+            os: windows-latest
+            binary: thermalsim_core.dll
+          - platform: macos
+            os: macos-latest
+            binary: libthermalsim_core.dylib
+
+    steps:
+      - name: Checkout repository with upstream submodule
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install NumPy for native core verification
+        shell: bash
+        run: python -m pip install --upgrade pip numpy
+
+      - name: Configure and build native C++ core
+        shell: bash
+        run: |
+          set -euo pipefail
+          NATIVE_SRC="upstream/KiCad_Thermal_Sim/native"
+          if [ "${{ matrix.platform }}" = "windows" ]; then
+            cmake -S "$NATIVE_SRC" -B native-build -A x64
+            cmake --build native-build --config Release
+          elif [ "${{ matrix.platform }}" = "macos" ]; then
+            # Build universal2 (Apple Silicon + Intel) without Homebrew libomp
+            # so end-users need zero external runtime libraries.
+            cmake -S "$NATIVE_SRC" -B native-build \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+              -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
+              -DCMAKE_DISABLE_FIND_PACKAGE_OpenMP=TRUE
+            cmake --build native-build --config Release
+          else
+            cmake -S "$NATIVE_SRC" -B native-build -DCMAKE_BUILD_TYPE=Release
+            cmake --build native-build --config Release
+          fi
+          ls -lh "$NATIVE_SRC/bin/${{ matrix.binary }}"
+
+      - name: Inspect binary dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="upstream/KiCad_Thermal_Sim/native/bin/${{ matrix.binary }}"
+          if [ "${{ matrix.platform }}" = "linux" ]; then
+            ldd "$BIN"
+          elif [ "${{ matrix.platform }}" = "macos" ]; then
+            lipo -info "$BIN"
+            otool -L "$BIN"
+            if otool -L "$BIN" | grep -E "homebrew|usr/local"; then
+              echo "ERROR: Unexpected non-system dependency in macOS dylib" >&2
+              exit 1
+            fi
+          fi
+
+      - name: Verify native core ABI v4 and kernels
+        shell: bash
+        run: |
+          python - <<'EOF'
+          import sys
+          from pathlib import Path
+          import numpy as np
+
+          sys.path.insert(0, str(Path("upstream/KiCad_Thermal_Sim").resolve()))
+          import native_core
+
+          binary = Path("upstream/KiCad_Thermal_Sim/native/bin") / "${{ matrix.binary }}"
+          assert binary.is_file(), f"Missing native binary: {binary}"
+
+          core = native_core.NativeCore(binary)
+          print(
+              f"Loaded {binary.name}: version={core.version}, "
+              f"has_mg={core.has_mg}, has_compact={core.has_compact}, has_pcg={core.has_pcg}"
+          )
+          assert core.version == 4, f"Expected ABI v4, got {core.version}"
+          assert core.has_mg is True
+          assert core.has_compact is True
+          assert core.has_pcg is True
+
+          # Exercise parallel vector kernel (> 65536 elements)
+          rng = np.random.default_rng(42)
+          a = rng.standard_normal(100_000)
+          b = rng.standard_normal(100_000)
+          got = core.dot_f64(a, b)
+          expected = float(np.dot(a, b))
+          assert np.isclose(got, expected, rtol=1e-12, atol=1e-12), (
+              f"dot_f64 mismatch: got={got}, expected={expected}"
+          )
+
+          # Exercise compact stencil + fused dot kernel (ABI v4)
+          layers, rows, cols = 2, 32, 32
+          n = layers * rows * cols
+          copper_mask = np.zeros((layers, rows, cols), dtype=np.uint8)
+          copper_mask[:, 8:24, 8:24] = 1
+          via_enh = np.ones((rows, cols), dtype=np.float32)
+          hs_mask = np.zeros((rows, cols), dtype=np.uint8)
+          gx_lut = np.array([[0.05, 0.1, 1.0], [0.05, 0.1, 1.0]], dtype=np.float64)
+          gy_lut = np.array([[0.05, 0.1, 1.0], [0.05, 0.1, 1.0]], dtype=np.float64)
+          gz_scale = np.array([0.2], dtype=np.float64)
+          cap_lut = np.array([[0.005, 0.01], [0.005, 0.01]], dtype=np.float64)
+          p = rng.standard_normal(n)
+          out, dot_val = core.apply_compact_dot(
+              layers,
+              rows,
+              cols,
+              copper_mask,
+              via_enh,
+              hs_mask,
+              gx_lut,
+              gy_lut,
+              gz_scale,
+              cap_lut,
+              0.0,
+              0.002,
+              0.002,
+              0.01,
+              1.5,
+              p,
+          )
+          assert np.isfinite(dot_val) and dot_val > 0.0
+          assert np.isclose(dot_val, float(np.dot(p, out)), rtol=1e-12, atol=1e-12)
+          print("Native core smoke test passed.")
+          EOF
+
+      - name: Upload native binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.platform }}
+          path: upstream/KiCad_Thermal_Sim/native/bin/${{ matrix.binary }}
+          if-no-files-found: error
+
+  package-release:
+    name: Build Universal Release ZIP & Test
+    needs: build-native
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository with upstream submodule
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install FabThermSim and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Download all platform native binaries into staging directory
+        uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: native_bin_staging
+          merge-multiple: true
+
+      - name: Verify all platform binaries are present in staging directory
+        run: |
+          set -euo pipefail
+          ls -lh native_bin_staging/
+          for f in thermalsim_core.dll libthermalsim_core.so libthermalsim_core.dylib; do
+            test -f "native_bin_staging/$f" || { echo "Missing native_bin_staging/$f" >&2; exit 1; }
+          done
+          mkdir -p upstream/KiCad_Thermal_Sim/native/bin
+          cp native_bin_staging/libthermalsim_core.so upstream/KiCad_Thermal_Sim/native/bin/libthermalsim_core.so
+
+      - name: Verify upstream submodule is unmodified
+        run: |
+          test -z "$(git -C upstream/KiCad_Thermal_Sim status --porcelain)"
+
+      - name: Determine release version and tag
+        id: meta
+        env:
+          GITHUB_REF: ${{ github.ref }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          python - <<'EOF'
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, str(Path("scripts").resolve()))
+          import build_release_zip
+
+          def clean_version(raw: str) -> str:
+              return re.sub(r"^[vV]\.?", "", raw.strip())
+
+          ref = os.environ.get("GITHUB_REF", "")
+          input_ver = os.environ.get("INPUT_VERSION", "").strip()
+          if ref.startswith("refs/tags/v"):
+              version = clean_version(ref[len("refs/tags/"):])
+              release_tag = ref[len("refs/tags/"):]
+          elif input_ver:
+              version = clean_version(input_ver)
+              release_tag = f"v{version}"
+          else:
+              version = build_release_zip.read_project_version(Path("pyproject.toml"))
+              release_tag = f"v{version}"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"version={version}\n")
+              fh.write(f"release_tag={release_tag}\n")
+
+          print(f"Resolved version={version}, release_tag={release_tag}")
+          EOF
+
+      - name: Build universal release ZIP and checksums
+        run: |
+          set -euo pipefail
+          python scripts/build_release_zip.py \
+            --native-bin-dir native_bin_staging \
+            --output-dir dist \
+            --version "${{ steps.meta.outputs.version }}"
+          cat dist/SHA256SUMS.txt
+
+      - name: Validate universal release ZIP contents
+        run: |
+          python - <<'EOF'
+          import zipfile
+
+          version = "${{ steps.meta.outputs.version }}"
+          top = f"FabThermSim-v{version}"
+          zip_path = f"dist/{top}.zip"
+          required = {
+              f"{top}/FabThermSim.py",
+              f"{top}/README.md",
+              f"{top}/LICENSE",
+              f"{top}/requirements.txt",
+              f"{top}/engine/KiCad_Thermal_Sim/native/bin/thermalsim_core.dll",
+              f"{top}/engine/KiCad_Thermal_Sim/native/bin/libthermalsim_core.so",
+              f"{top}/engine/KiCad_Thermal_Sim/native/bin/libthermalsim_core.dylib",
+          }
+          with zipfile.ZipFile(zip_path, "r") as zf:
+              names = set(zf.namelist())
+              missing = sorted(required - names)
+              assert not missing, f"ZIP missing required entries: {missing}"
+              for bad_prefix in (f"{top}/scripts/", f"{top}/tests/", f"{top}/.github/", f"{top}/src/"):
+                  bad = [n for n in names if n.startswith(bad_prefix)]
+                  assert not bad, f"Unexpected dev entries in ZIP: {bad}"
+              for bad_exact in (f"{top}/pyproject.toml", f"{top}/UPSTREAM_SYNC.md", f"{top}/RELEASE_METADATA.json"):
+                  assert bad_exact not in names, f"Unexpected repo file in ZIP: {bad_exact}"
+              print(f"Validated {zip_path}: {len(names)} files, all 3 native binaries bundled.")
+          EOF
+
+      - name: Run full pytest suite
+        env:
+          THERMALSIM_HEADLESS: "1"
+        run: pytest -v
+
+      - name: Upload universal release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: FabThermSim-v${{ steps.meta.outputs.version }}-Universal
+          path: |
+            dist/FabThermSim-v${{ steps.meta.outputs.version }}.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Create or update GitHub Draft Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.create_draft_release == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          ZIP_PATH="dist/FabThermSim-v${VERSION}.zip"
+          SHA_PATH="dist/SHA256SUMS.txt"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$ZIP_PATH" "$SHA_PATH" --clobber
+          else
+            gh release create "$RELEASE_TAG" "$ZIP_PATH" "$SHA_PATH" \
+              --draft \
+              --title "FabThermSim v${VERSION}" \
+              --generate-notes
+          fi

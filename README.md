@@ -8,7 +8,7 @@
 - **Full Thermal & Electro-Thermal Engine**:
   - 2.5D multi-layer finite-difference thermal solver (steady-state & BDF2 transient with PWL power profiles and early steady-state stop)
   - DC current-flow Joule heating solver (pad-to-pad flows, equipotential sharing, MG-PCG, 2-pass electro-thermal coupling, via barrel current density & peak-gap diagnostics)
-  - Native C++/OpenMP v4 acceleration with automatic NumPy/SciPy fallback
+  - Universal Native C++/OpenMP v4 acceleration for Windows (`thermalsim_core.dll`), Linux (`libthermalsim_core.so`), and macOS Universal2 (`libthermalsim_core.dylib`), with automatic NumPy/SciPy fallback
   - Automatic stackup extraction from IPC-2581 (with optional manual override)
   - Heatsink / thermal-pad boundary support (from IPC-2581 layers or explicit CLI/GUI rectangle & polygon regions, attachable to **Bottom (`B.Cu`)** or **Top (`F.Cu`)** via `--heatsink-side`)
   - Interactive HTML report, thermal & current-density plots, `summary.json`, parameter sweeps, and run comparisons
@@ -46,7 +46,8 @@ pip install -e ".[dev]"
 fabthermsim inspect board.xml
 
 # Check bundled upstream ThermalSim version and native C++/OpenMP status
-fabthermsim sync-info
+fabthermsim sync-info --pretty
+# (Or in standalone release ZIPs: python FabThermSim.py sync-info --pretty)
 
 # Run a steady-state thermal simulation
 fabthermsim run board.xml --steady-state --pad U1.37=2.5W --out ./results
@@ -80,6 +81,19 @@ Launching `fabthermsim-gui` (or opening `FabThermSim.py` with Python in release 
 - **Interactive Heatsink Drawing**:
   - **Heatsink Rect**: Switch to **Heatsink Rect** on the toolbar and drag a rectangle directly over the PCB layout to add `User.Eco1` rectangular thermal-pad heatsink regions.
   - **Heatsink Poly (connected points)**: Switch to **Heatsink Poly** on the toolbar and click connected vertices on the PCB layout to draw an arbitrary polygon heatsink (click the highlighted start vertex, double-click, or press `Enter` to close; press `Backspace`/`Delete` or right-click to undo the last vertex; press `Esc` to cancel; right-drag still pans). Synchronized with **Define Heatsink Region(s)...** (which also accepts `x1,y1; x2,y2; x3,y3; ...` polygon coordinates).
+
+## Native C++/OpenMP v4 Acceleration & Verification
+
+Universal release archives bundle prebuilt native binaries inside `engine/KiCad_Thermal_Sim/native/bin/` for all three desktop platforms:
+
+- **Windows (x64)**: `thermalsim_core.dll` (multi-core OpenMP via MSVC `vcomp140.dll`; requires the standard Microsoft Visual C++ Redistributable x64)
+- **Linux (x86_64)**: `libthermalsim_core.so` (multi-core OpenMP via `libgomp.so.1`)
+- **macOS (Universal2: Apple Silicon + Intel)**: `libthermalsim_core.dylib` (zero external Homebrew dependencies)
+
+Verify that native acceleration is active on your system:
+
+- **CLI**: Run `fabthermsim sync-info --pretty` (or `python FabThermSim.py sync-info --pretty` from an extracted release ZIP) and confirm `"has_native_core": true`, `"native_core_version": 4`, and `"has_native_pcg": true`.
+- **Desktop GUI**: Check the **Engine** indicator in the left **Board & Stackup Summary** panel and status bar, which shows `Engine: Native C++/OpenMP v4 (multi-core)` when active (or `Engine: NumPy/SciPy fallback (single-core — native core unavailable)` if missing).
 
 ## Architecture (Strategy C)
 

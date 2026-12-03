@@ -25,6 +25,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 _EXCLUDED_DIR_NAMES = frozenset({".git", "__pycache__", "tests", "dist", "docs", ".pytest_cache"})
 _EXCLUDED_FILE_SUFFIXES = frozenset({".pyc", ".pyo", ".pyd"})
 _EXCLUDED_FILE_NAMES = frozenset({".DS_Store", "Thumbs.db"})
+_NATIVE_BINARY_SUFFIXES = frozenset({".dll", ".so", ".dylib"})
 
 # Exact runtime Python modules required from upstream/KiCad_Thermal_Sim.
 # Excludes dev scripts, benchmarks, tests, PCM packager, standalone CLI, and installer.
@@ -120,6 +121,15 @@ def _is_excluded_file(path: Path) -> bool:
     )
 
 
+def _is_native_binary(path: Path) -> bool:
+    """Return True if ``path`` is a distributable native shared library."""
+    return (
+        path.is_file()
+        and not _is_excluded_file(path)
+        and path.suffix.lower() in _NATIVE_BINARY_SUFFIXES
+    )
+
+
 def _walk_clean_files(root: Path, *, py_only: bool = False) -> List[Path]:
     """Recursively collect non-excluded files under ``root``."""
     if not root.is_dir():
@@ -153,7 +163,7 @@ FabThermSim parses IPC-2581 (`.xml`, `.cvg`, `.zip`) board files directly and ru
 - **Thermal & Electro-Thermal Solvers**:
   - 2.5D multi-layer finite-difference thermal solver (steady-state and transient BDF2 with PWL power profiles)
   - DC current-flow Joule heating solver (pad-to-pad flows, equipotential sharing, 2-pass electro-thermal coupling, via barrel diagnostics)
-  - Prebuilt native C++/OpenMP acceleration (with automatic NumPy/SciPy fallback)
+  - Universal prebuilt Native C++/OpenMP v4 acceleration for Windows (`thermalsim_core.dll`), Linux (`libthermalsim_core.so`), and macOS Universal2 (`libthermalsim_core.dylib`), with automatic NumPy/SciPy fallback
   - Top (`F.Cu`) or Bottom (`B.Cu`) heatsink side selection, rectangle & polygon thermal-pad boundaries, interactive HTML reports, PNG thermal/current-density plots, parameter sweeps, and run comparisons
 - **Desktop GUI & CLI**: Includes both a standalone wxPython desktop application and a JSON-output command-line interface.
 
@@ -237,6 +247,20 @@ In the desktop GUI, the main window displays the board/stackup summary on the le
   - **Heatsink Rect**: Switch to **Heatsink Rect** on the toolbar and drag rectangles directly over the PCB to add `User.Eco1` rectangular thermal-pad heatsink regions.
   - **Heatsink Poly (connected points)**: Switch to **Heatsink Poly** on the toolbar and click connected vertices on the PCB to draw an arbitrary polygon heatsink (click the highlighted start vertex, double-click, or press `Enter` to close; press `Backspace`/`Delete` or right-click to undo the last vertex; press `Esc` to cancel; right-drag still pans). Synchronized with **Define Heatsink Region(s)...** (which also accepts `x1,y1; x2,y2; x3,y3; ...` polygon coordinates).
 
+## Native Acceleration & Verification
+
+This release bundles prebuilt **Native C++/OpenMP v4** shared libraries for all desktop platforms inside `engine/KiCad_Thermal_Sim/native/bin/`:
+
+- **Windows (x64)**: `thermalsim_core.dll` (multi-core OpenMP via MSVC `vcomp140.dll`)
+- **Linux (x86_64)**: `libthermalsim_core.so` (multi-core OpenMP via `libgomp.so.1`)
+- **macOS (Universal2: Apple Silicon + Intel)**: `libthermalsim_core.dylib` (zero external Homebrew dependencies)
+
+How to verify native acceleration is active on your machine:
+
+- **CLI**: Run `python FabThermSim.py sync-info --pretty` (or `python3 FabThermSim.py sync-info --pretty`) and confirm `"has_native_core": true`, `"native_core_version": 4`, and `"has_native_pcg": true`.
+- **Desktop GUI**: Check the **Engine** indicator in the left **Board & Stackup Summary** panel and status bar, which shows `Engine: Native C++/OpenMP v4 (multi-core)` when active (or `Engine: NumPy/SciPy fallback (single-core — native core unavailable)` if unavailable).
+- **Windows note**: `thermalsim_core.dll` uses the standard Microsoft Visual C++ Redistributable (`vcruntime140.dll` / `vcomp140.dll`). If your Windows installation reports fallback mode, install the official Microsoft Visual C++ Redistributable (x64).
+
 ## License
 
 MIT License — see [LICENSE](LICENSE) and [engine/KiCad_Thermal_Sim/LICENSE.txt](engine/KiCad_Thermal_Sim/LICENSE.txt).
@@ -314,8 +338,20 @@ def build_launcher_script() -> str:
     )
 
 
-def collect_release_entries(repo_root: Path) -> Tuple[List[Tuple[Path, str]], List[str]]:
+def collect_release_entries(
+    repo_root: Path,
+    native_bin_dir: Optional[Path] = None,
+) -> Tuple[List[Tuple[Path, str]], List[str]]:
     """Collect ``(source_path, archive_relative_path)`` entries for the release ZIP.
+
+    Parameters
+    ----------
+    repo_root : Path
+        Root directory of the FabThermSim repository.
+    native_bin_dir : Path or None, optional
+        Optional directory containing prebuilt native binaries
+        (``.dll``, ``.so``, ``.dylib``). Defaults to
+        ``<repo_root>/upstream/KiCad_Thermal_Sim/native/bin``.
 
     Returns
     -------
@@ -363,10 +399,18 @@ def collect_release_entries(repo_root: Path) -> Tuple[List[Tuple[Path, str]], Li
     add_optional("upstream/KiCad_Thermal_Sim/ThermalSim_icon.png", f"{engine_prefix}/ThermalSim_icon.png")
 
     native_binaries_included: List[str] = []
-    native_bin_dir = upstream_dir / "native" / "bin"
-    if native_bin_dir.is_dir():
-        for bin_file in sorted(native_bin_dir.iterdir()):
-            if bin_file.is_file() and not _is_excluded_file(bin_file):
+    if native_bin_dir is not None:
+        resolved_native_bin_dir = Path(native_bin_dir).resolve()
+        if not resolved_native_bin_dir.is_dir():
+            raise FileNotFoundError(
+                f"Native binary staging directory not found: {resolved_native_bin_dir}"
+            )
+    else:
+        resolved_native_bin_dir = upstream_dir / "native" / "bin"
+
+    if resolved_native_bin_dir.is_dir():
+        for bin_file in sorted(resolved_native_bin_dir.iterdir()):
+            if _is_native_binary(bin_file):
                 rel = f"{engine_prefix}/native/bin/{bin_file.name}"
                 entries[rel] = bin_file
                 native_binaries_included.append(rel)
@@ -395,6 +439,7 @@ def build_release_zip(
     repo_root: Path = REPO_ROOT,
     output_dir: Optional[Path] = None,
     version: Optional[str] = None,
+    native_bin_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Create minimal ``FabThermSim-v<version>.zip`` and ``SHA256SUMS.txt``."""
     repo_root = Path(repo_root).resolve()
@@ -407,7 +452,10 @@ def build_release_zip(
     zip_path = out_dir / zip_name
     sha256_path = out_dir / "SHA256SUMS.txt"
 
-    entries, native_binaries_included = collect_release_entries(repo_root)
+    entries, native_binaries_included = collect_release_entries(
+        repo_root,
+        native_bin_dir=native_bin_dir,
+    )
     upstream_dir = repo_root / "upstream" / "KiCad_Thermal_Sim"
 
     metadata: Dict[str, Any] = {
@@ -474,11 +522,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=None,
         help="Override release version string (defaults to pyproject.toml version).",
     )
+    parser.add_argument(
+        "--native-bin-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Directory containing prebuilt native binaries (.dll, .so, .dylib). "
+            "Defaults to <repo-root>/upstream/KiCad_Thermal_Sim/native/bin."
+        ),
+    )
     args = parser.parse_args(argv)
     summary = build_release_zip(
         repo_root=args.repo_root,
         output_dir=args.output_dir,
         version=args.version,
+        native_bin_dir=args.native_bin_dir,
     )
     print(f"Created release archive: {summary['zip_path']}")
     print(f"Size (bytes)           : {summary['size_bytes']}")
