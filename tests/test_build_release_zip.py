@@ -32,7 +32,7 @@ def test_read_project_and_upstream_versions() -> None:
 
     mod = _load_packager_module()
     version = mod.read_project_version(REPO_ROOT / "pyproject.toml")
-    assert version == "0.1.5"
+    assert version == "0.1.6"
     assert fabthermsim.__version__ == version
     upstream_ver = mod.read_upstream_version(REPO_ROOT / "upstream" / "KiCad_Thermal_Sim")
     assert upstream_ver != "unknown"
@@ -156,7 +156,8 @@ def test_build_release_zip_minimal_runtime_layout_and_checksum(tmp_path: Path) -
         assert "FabThermSim.py" in readme_text
         assert "python3 FabThermSim.py inspect" in readme_text
         assert "sync-info" in readme_text
-        assert "Native C++/OpenMP v5" in readme_text
+        assert "Native C++/OpenMP v6" in readme_text
+        assert "Zero-SciPy" in readme_text
         assert "thermalsim_core.dll" in readme_text
         assert "libthermalsim_core.so" in readme_text
         assert "libthermalsim_core.dylib" in readme_text
@@ -165,10 +166,10 @@ def test_build_release_zip_minimal_runtime_layout_and_checksum(tmp_path: Path) -
         for dev_term in ("git clone", "sync_upstream", "pytest", "submodule"):
             assert dev_term not in readme_text.lower()
 
-        # requirements.txt must list core runtime packages and optional wxPython comment
+        # requirements.txt must list core runtime packages (zero scipy) and optional wxPython comment
         req_text = zf.read(f"{top}/requirements.txt").decode("utf-8")
         assert "numpy" in req_text
-        assert "scipy" in req_text
+        assert "scipy" not in req_text.lower()
         assert "matplotlib" in req_text
         assert "wxPython" in req_text
 
@@ -210,7 +211,8 @@ def test_extracted_release_zip_runs_without_pythonpath_or_pcbnew(tmp_path: Path)
         release_root / "engine" / "KiCad_Thermal_Sim"
     ).resolve()
     assert sync_payload["capabilities"]["has_numpy"] is True
-    assert sync_payload["capabilities"]["has_scipy"] is True
+    assert isinstance(sync_payload["capabilities"]["has_scipy"], bool)
+    assert isinstance(sync_payload["capabilities"]["has_native_csr"], bool)
 
     # Run inspect on an IPC-2581 board with no PYTHONPATH and no pcbnew
     inspect_proc = subprocess.run(

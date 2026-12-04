@@ -108,7 +108,7 @@ def test_native_core_capabilities_contract():
     caps = get_capabilities()
     native = get_native_core()
     assert getattr(caps, "HAS_NUMPY", False) is True
-    assert getattr(caps, "HAS_SCIPY", False) is True
+    assert isinstance(getattr(caps, "HAS_SCIPY", False), bool)
     assert getattr(caps, "HAS_MATPLOTLIB", False) is True
     assert getattr(caps, "HAS_NATIVE_CORE", False) is True
     assert getattr(caps, "HAS_NATIVE_MG", False) is True

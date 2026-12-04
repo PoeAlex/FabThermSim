@@ -1,14 +1,15 @@
 # FabThermSim
 
-**Standalone IPC-2581 PCB Thermal & DC-Current Simulator** powered by [`KiCad_Thermal_Sim`](https://github.com/PoeAlex/KiCad_Thermal_Sim) (`v0.5.6+`) as an unmodified upstream git submodule.
+**Standalone IPC-2581 PCB Thermal & DC-Current Simulator** powered by [`KiCad_Thermal_Sim`](https://github.com/PoeAlex/KiCad_Thermal_Sim) (`v0.5.7+`) as an unmodified upstream git submodule.
 
 ## Highlights
 
 - **Pure IPC-2581 Input (`.xml`, `.cvg`, `.zip`)**: Parses IPC-2581 Rev A/B/C files directly using Python's standard library XML streaming parser—no KiCad installation or `pcbnew` runtime required.
 - **Full Thermal & Electro-Thermal Engine**:
-  - 2.5D multi-layer finite-difference thermal solver (steady-state & BDF2 transient with PWL power profiles and early steady-state stop, `0.01 mm` minimum cell size, custom grids up to **400M** nodes; `v0.5.5`/`v0.5.6` cut 93.7M-node Peak RAM to ~4.75 GiB, −240 MiB in `v0.5.6` via fused single-pass stencil, ~55–85 MB/M thermal or ~85–130 MB/M with Current Heating)
-  - DC current-flow Joule heating solver (pad-to-pad flows, equipotential sharing, MG-PCG with >6 multigrid levels, 64-bit node keys, coarsest-level LU cap & SuperLU OOM guard for 80M+ node boards, 2-pass electro-thermal coupling, via barrel current density & peak-gap diagnostics)
-  - Universal Native C++/OpenMP v5 acceleration for Windows (`thermalsim_core.dll`), Linux (`libthermalsim_core.so`), and macOS Universal2 (`libthermalsim_core.dylib`), featuring Compact-v5 Low-RAM operators, symmetric Red-Black Z-line Thomas smoother, 64-thread OpenMP cap, x86-64 AVX2/FMA build flags, and automatic NumPy/SciPy fallback
+  - 2.5D multi-layer finite-difference thermal solver (steady-state & BDF2 transient with PWL power profiles and early steady-state stop, `0.01 mm` minimum cell size, custom grids up to **400M** nodes; unified matrix-free thermal solver with pure-NumPy Cholesky coarse solve, `v0.5.6` cut 93.7M-node Peak RAM by 240 MiB to ~4.75 GiB, ~55–85 MB/M thermal or ~85–130 MB/M with Current Heating)
+  - DC current-flow Joule heating solver (pad-to-pad flows, equipotential sharing, 12-level `int64` Geometric-Aggregation `float32` Galerkin Multigrid PCG accelerated by ABI v6 OpenMP CSR kernels `connected_components`, `spmv`, `jacobi_smooth`, `galerkin_coarsen`, pure-NumPy dense Cholesky/solve for `<= 1500`-node nets & coarse levels, 2-pass electro-thermal coupling, via barrel current density & peak-gap diagnostics)
+  - **Zero-SciPy Runtime**: Requires only `numpy` and `matplotlib` (optional `wxPython` for the desktop GUI)
+  - Universal Native C++/OpenMP v6 acceleration for Windows (`thermalsim_core.dll`), Linux (`libthermalsim_core.so`), and macOS Universal2 (`libthermalsim_core.dylib`), featuring Compact Low-RAM operators, symmetric Red-Black Z-line Thomas smoother, OpenMP CSR electrical kernels, 64-thread OpenMP cap, x86-64 AVX2/FMA build flags, and automatic pure-NumPy fallback
   - Automatic stackup extraction from IPC-2581 (with optional manual override)
   - Heatsink / thermal-pad boundary support (from IPC-2581 layers or explicit CLI/GUI rectangle & polygon regions, attachable to **Bottom (`B.Cu`)** or **Top (`F.Cu`)** via `--heatsink-side`, with automatic `<board>.fabthermsim.json` sidecar persistence, `Save...`/`Load...` presets, `--heatsink-file`, and per-run `heatsink_geometry.json` snapshots)
   - Interactive HTML report, thermal & current-density plots, `summary.json`, parameter sweeps, and run comparisons
@@ -87,7 +88,7 @@ Launching `fabthermsim-gui` (or opening `FabThermSim.py` with Python in release 
   - **Heatsink Poly (connected points)**: Switch to **Heatsink Poly** on the toolbar and click connected vertices on the PCB layout to draw an arbitrary polygon heatsink (click the highlighted start vertex, double-click, or press `Enter` to close; press `Backspace`/`Delete` or right-click to undo the last vertex; press `Esc` to cancel; right-drag still pans). Synchronized with **Define Heatsink Region(s)...** (which also accepts `x1,y1; x2,y2; x3,y3; ...` polygon coordinates).
   - **Automatic Sidecar & Export/Import**: Drawn TIM heatsink regions and `Heatsink Side` are automatically saved to `<board_stem>.fabthermsim.json` beside the board file (leaving the IPC-2581 file untouched) and restored next time you open the board. Use **Save...** / **Load...** inside **Define Heatsink Region(s)...** to compare or reuse multiple TIM variants, and pass `--heatsink-file PATH` in the CLI. Simulation runs also archive `heatsink_geometry.json` in the output directory.
 
-## Native C++/OpenMP v5 Acceleration & Verification
+## Native C++/OpenMP v6 Acceleration & Verification
 
 Universal release archives bundle prebuilt native binaries inside `engine/KiCad_Thermal_Sim/native/bin/` for all three desktop platforms:
 
@@ -97,8 +98,8 @@ Universal release archives bundle prebuilt native binaries inside `engine/KiCad_
 
 Verify that native acceleration is active on your system:
 
-- **CLI**: Run `fabthermsim sync-info --pretty` (or `python FabThermSim.py sync-info --pretty` from an extracted release ZIP) and confirm `"has_native_core": true`, `"native_core_version": 5`, `"has_native_pcg": true`, and `"has_native_zline": true`.
-- **Desktop GUI**: Check the **Engine** indicator in the left **Board & Stackup Summary** panel and status bar, which shows `Engine: Native C++/OpenMP v5 (multi-core)` when active (or `Engine: NumPy/SciPy fallback (single-core — native core unavailable)` if missing).
+- **CLI**: Run `fabthermsim sync-info --pretty` (or `python FabThermSim.py sync-info --pretty` from an extracted release ZIP) and confirm `"has_native_core": true`, `"native_core_version": 6`, `"has_native_pcg": true`, `"has_native_zline": true`, and `"has_native_csr": true`.
+- **Desktop GUI**: Check the **Engine** indicator in the left **Board & Stackup Summary** panel and status bar, which shows `Engine: Native C++/OpenMP v6 (multi-core)` when active (or fallback status if missing).
 
 ## Architecture (Strategy C)
 

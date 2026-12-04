@@ -1320,6 +1320,7 @@ def get_upstream_info() -> Dict[str, Any]:
             "has_native_compact": bool(getattr(caps, "HAS_NATIVE_COMPACT", False)),
             "has_native_pcg": bool(getattr(caps, "HAS_NATIVE_PCG", False)),
             "has_native_zline": bool(getattr(caps, "HAS_NATIVE_ZLINE", False)),
+            "has_native_csr": bool(getattr(caps, "HAS_NATIVE_CSR", False)),
             "native_core_version": native_version,
         },
     }
