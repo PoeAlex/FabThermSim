@@ -363,6 +363,27 @@ def _parse_heatsink_regions(args: argparse.Namespace) -> Optional[List[Dict[str,
     return regions or None
 
 
+def _parse_heatsink_inputs(
+    args: argparse.Namespace,
+) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
+    """Load optional ``--heatsink-file`` and append ``--heatsink-rect``/``--heatsink-poly``."""
+    regions: List[Dict[str, Any]] = []
+    file_side: Optional[str] = None
+    hs_file = getattr(args, "heatsink_file", None)
+    if hs_file:
+        try:
+            loaded = api.load_heatsink_geometry(hs_file)
+        except (FileNotFoundError, OSError, ValueError) as exc:
+            raise _CliUsageError(f"Failed to load --heatsink-file {hs_file!r}: {exc}") from exc
+        regions.extend(loaded["heatsink_regions"])
+        file_side = loaded["heatsink_side"]
+
+    cli_regions = _parse_heatsink_regions(args)
+    if cli_regions:
+        regions.extend(cli_regions)
+    return (regions or None), file_side
+
+
 def _parse_stackup_override(args: argparse.Namespace) -> Optional[Dict[str, Any]]:
     """Build an optional ``stackup_override`` dict from CLI flags."""
     override: Dict[str, Any] = {}
@@ -443,7 +464,10 @@ def _merge_power_pads(existing: Any, cli_pads: List[Dict[str, str]]) -> List[Any
     return merged
 
 
-def _build_job_config(args: argparse.Namespace) -> Dict[str, Any]:
+def _build_job_config(
+    args: argparse.Namespace,
+    file_heatsink_side: Optional[str] = None,
+) -> Dict[str, Any]:
     """Build merged ``job_config`` dict from optional ``--config`` and CLI flags."""
     config: Dict[str, Any] = {}
     if getattr(args, "config", None):
@@ -519,6 +543,8 @@ def _build_job_config(args: argparse.Namespace) -> Dict[str, Any]:
             config["heatsink_side"] = api.normalize_heatsink_side(config["heatsink_side"])
         except ValueError as exc:
             raise _CliUsageError(str(exc)) from exc
+    elif file_heatsink_side is not None:
+        config["heatsink_side"] = api.normalize_heatsink_side(file_heatsink_side)
     else:
         config["heatsink_side"] = "bottom"
 
@@ -559,6 +585,14 @@ def _build_job_config(args: argparse.Namespace) -> Dict[str, Any]:
 
 def _add_board_override_flags(parser: argparse.ArgumentParser) -> None:
     """Attach IPC-2581 heatsink region and stackup override flags."""
+    parser.add_argument(
+        "--heatsink-file",
+        metavar="PATH",
+        help=(
+            "Load saved TIM heatsink regions and side from a .fabthermsim.json file "
+            "(explicit --heatsink-rect/--heatsink-poly append; --heatsink-side overrides)."
+        ),
+    )
     parser.add_argument(
         "--heatsink-rect",
         action="append",
@@ -909,18 +943,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.command == "gui":
             from . import gui
 
-            heatsink_regions = _parse_heatsink_regions(args)
+            heatsink_regions, file_side = _parse_heatsink_inputs(args)
             stackup_override = _parse_stackup_override(args)
             gui_kwargs: Dict[str, Any] = {
                 "board_path": args.board,
                 "heatsink_regions": heatsink_regions,
                 "stackup_override": stackup_override,
             }
+            eff_gui_side = getattr(args, "heatsink_side", None) or file_side
             try:
-                if "heatsink_side" in inspect.signature(gui.launch_gui).parameters:
-                    gui_kwargs["heatsink_side"] = api.normalize_heatsink_side(
-                        getattr(args, "heatsink_side", None)
-                    )
+                if (
+                    eff_gui_side is not None
+                    and "heatsink_side" in inspect.signature(gui.launch_gui).parameters
+                ):
+                    gui_kwargs["heatsink_side"] = api.normalize_heatsink_side(eff_gui_side)
             except (TypeError, ValueError):
                 pass
             return int(gui.launch_gui(**gui_kwargs))
@@ -940,9 +976,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 **info,
             }
         elif args.command == "inspect":
-            heatsink_regions = _parse_heatsink_regions(args)
+            heatsink_regions, file_side = _parse_heatsink_inputs(args)
             stackup_override = _parse_stackup_override(args)
-            heatsink_side = api.normalize_heatsink_side(getattr(args, "heatsink_side", None))
+            heatsink_side = api.normalize_heatsink_side(
+                getattr(args, "heatsink_side", None) or file_side
+            )
             with contextlib.redirect_stdout(sys.stderr):
                 result = api.inspect_board(
                     args.board,
@@ -951,9 +989,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                     heatsink_side=heatsink_side,
                 )
         elif args.command == "validate":
-            heatsink_regions = _parse_heatsink_regions(args)
+            heatsink_regions, file_side = _parse_heatsink_inputs(args)
             stackup_override = _parse_stackup_override(args)
-            job_config = _build_job_config(args)
+            job_config = _build_job_config(args, file_heatsink_side=file_side)
             with contextlib.redirect_stdout(sys.stderr):
                 result = api.validate_job(
                     args.board,
@@ -962,9 +1000,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                     stackup_override=stackup_override,
                 )
         elif args.command == "run":
-            heatsink_regions = _parse_heatsink_regions(args)
+            heatsink_regions, file_side = _parse_heatsink_inputs(args)
             stackup_override = _parse_stackup_override(args)
-            job_config = _build_job_config(args)
+            job_config = _build_job_config(args, file_heatsink_side=file_side)
             refill = bool(job_config.get("refill_zones", False))
             with contextlib.redirect_stdout(sys.stderr):
                 result = api.run_simulation(
@@ -978,10 +1016,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     stackup_override=stackup_override,
                 )
         elif args.command == "sweep":
-            heatsink_regions = _parse_heatsink_regions(args)
+            heatsink_regions, file_side = _parse_heatsink_inputs(args)
             stackup_override = _parse_stackup_override(args)
             values = _parse_values_list(args.values)
-            job_config = _build_job_config(args)
+            job_config = _build_job_config(args, file_heatsink_side=file_side)
             refill = bool(job_config.get("refill_zones", False))
             with contextlib.redirect_stdout(sys.stderr):
                 result = api.run_parameter_sweep(

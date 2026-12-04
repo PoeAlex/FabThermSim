@@ -359,6 +359,21 @@ class StandaloneThermalController:
         setattr(board, "heatsink_side", self.heatsink_side)
         return board
 
+    def _save_heatsink_sidecar(self) -> None:
+        """Persist current TIM heatsink geometry and side to ``<board_stem>.fabthermsim.json``."""
+        if not self.board_path or self.board is None:
+            return
+        try:
+            sidecar_path = api.default_heatsink_sidecar_path(self.board_path)
+            api.save_heatsink_geometry(
+                sidecar_path,
+                self.heatsink_regions,
+                heatsink_side=self.heatsink_side,
+                board_name=Path(self.board_path).name,
+            )
+        except OSError:
+            pass
+
     def load_file(
         self,
         board_path: str | Path,
@@ -390,10 +405,29 @@ class StandaloneThermalController:
 
         self._clear_plugin_caches()
         self.board_path = str(path_obj)
-        self.heatsink_regions = api.normalize_heatsink_regions(heatsink_regions)
+        sidecar_data: Optional[Dict[str, Any]] = None
+        if heatsink_regions is None or heatsink_side is None:
+            sidecar_path = api.default_heatsink_sidecar_path(path_obj)
+            if sidecar_path.is_file():
+                try:
+                    sidecar_data = api.load_heatsink_geometry(sidecar_path)
+                except (OSError, ValueError):
+                    sidecar_data = None
+
+        if heatsink_regions is not None:
+            self.heatsink_regions = api.normalize_heatsink_regions(heatsink_regions)
+        elif sidecar_data is not None:
+            self.heatsink_regions = list(sidecar_data["heatsink_regions"])
+        else:
+            self.heatsink_regions = []
+
         self.stackup_override = dict(stackup_override) if stackup_override else None
         if heatsink_side is not None:
             self.heatsink_side = normalize_heatsink_side(heatsink_side)
+        elif sidecar_data is not None:
+            self.heatsink_side = sidecar_data["heatsink_side"]
+        else:
+            self.heatsink_side = "bottom"
 
         if upstream_bridge.is_ipc2581_path(path_obj):
             self.document = parse_ipc2581(path_obj)
@@ -418,6 +452,7 @@ class StandaloneThermalController:
             else:
                 self.view_model.heatsink_side = norm
                 self.view_model.heatsink_version += 1
+        self._save_heatsink_sidecar()
         if self.board_summary:
             self.board_summary["heatsink_side"] = norm
             return dict(self.board_summary)
@@ -439,6 +474,7 @@ class StandaloneThermalController:
             self.board = self._load_board_with_side(self.board_path)
 
         self._refresh_board_metadata()
+        self._save_heatsink_sidecar()
         return dict(self.board_summary)
 
     def add_heatsink_region(
@@ -601,6 +637,21 @@ class StandaloneThermalController:
                     except Exception:
                         pass
                 self.wx.MessageBox(error_text, "FabThermSim Error")
+                return
+
+            if self.heatsink_regions or self.heatsink_side != "bottom":
+                last_artifacts = getattr(self.plugin, "last_artifacts", None)
+                run_dir = getattr(last_artifacts, "run_dir", None)
+                if run_dir and os.path.isdir(run_dir):
+                    try:
+                        api.save_heatsink_geometry(
+                            Path(run_dir) / "heatsink_geometry.json",
+                            self.heatsink_regions,
+                            heatsink_side=self.heatsink_side,
+                            board_name=self.board_summary.get("board_name", ""),
+                        )
+                    except OSError:
+                        pass
 
         def close_callback() -> None:
             self.plugin.settings_dialog = None
@@ -728,6 +779,7 @@ def create_heatsink_regions_dialog_class(wx: Any) -> type:
             board_bbox_mm: Tuple[float, float, float, float],
             native_eco1_count: int = 0,
             initial_heatsink_side: str = "bottom",
+            board_path: Optional[str] = None,
         ) -> None:
             style = getattr(wx, "DEFAULT_DIALOG_STYLE", 0) | getattr(wx, "RESIZE_BORDER", 0)
             super().__init__(parent, title="Define Heatsink Region(s)", style=style)
@@ -737,6 +789,7 @@ def create_heatsink_regions_dialog_class(wx: Any) -> type:
             ]
             self._heatsink_side: str = normalize_heatsink_side(initial_heatsink_side)
             self._board_bbox = board_bbox_mm
+            self._board_path = str(board_path) if board_path else ""
             bx0, by0, bw, bh = board_bbox_mm
 
             sizer = wx.BoxSizer(wx.VERTICAL)
@@ -822,6 +875,12 @@ def create_heatsink_regions_dialog_class(wx: Any) -> type:
             sizer.Add(action_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
 
             btn_row = wx.BoxSizer(wx.HORIZONTAL)
+            self.btn_save = wx.Button(self, label="Save...")
+            self.btn_save.Bind(wx.EVT_BUTTON, self._on_save_json)
+            self.btn_load = wx.Button(self, label="Load...")
+            self.btn_load.Bind(wx.EVT_BUTTON, self._on_load_json)
+            btn_row.Add(self.btn_save, 0, wx.RIGHT, 6)
+            btn_row.Add(self.btn_load, 0, wx.RIGHT, 6)
             btn_row.AddStretchSpacer()
             btn_ok = wx.Button(self, wx.ID_OK, label="Apply")
             btn_ok.Bind(wx.EVT_BUTTON, self._on_ok)
@@ -929,6 +988,81 @@ def create_heatsink_regions_dialog_class(wx: Any) -> type:
         def _on_clear_all(self, event: Any) -> None:
             _ = event
             self._regions = []
+            self._render_regions()
+
+        def _on_save_json(self, event: Any) -> None:
+            _ = event
+            wildcard = (
+                "FabThermSim heatsink files (*.fabthermsim.json;*.json)|"
+                "*.fabthermsim.json;*.json|All files (*.*)|*.*"
+            )
+            default_dir = (
+                os.path.dirname(self._board_path) if self._board_path else os.getcwd()
+            )
+            default_file = (
+                api.default_heatsink_sidecar_path(self._board_path).name
+                if self._board_path
+                else "heatsink.fabthermsim.json"
+            )
+            style = getattr(wx, "FD_SAVE", 0) | getattr(wx, "FD_OVERWRITE_PROMPT", 0)
+            dlg = wx.FileDialog(
+                self,
+                message="Save TIM Heatsink Geometry",
+                defaultDir=default_dir,
+                defaultFile=default_file,
+                wildcard=wildcard,
+                style=style,
+            )
+            try:
+                if dlg.ShowModal() != wx.ID_OK:
+                    return
+                out_path = dlg.GetPath()
+            finally:
+                dlg.Destroy()
+            try:
+                api.save_heatsink_geometry(
+                    out_path,
+                    self._regions,
+                    heatsink_side=self.get_heatsink_side(),
+                    board_name=Path(self._board_path).name if self._board_path else "",
+                )
+            except (OSError, ValueError) as exc:
+                wx.MessageBox(f"Failed to save heatsink geometry:\n{exc}", "FabThermSim Error")
+
+        def _on_load_json(self, event: Any) -> None:
+            _ = event
+            wildcard = (
+                "FabThermSim heatsink files (*.fabthermsim.json;*.json)|"
+                "*.fabthermsim.json;*.json|All files (*.*)|*.*"
+            )
+            default_dir = (
+                os.path.dirname(self._board_path) if self._board_path else os.getcwd()
+            )
+            style = getattr(wx, "FD_OPEN", 0) | getattr(wx, "FD_FILE_MUST_EXIST", 0)
+            dlg = wx.FileDialog(
+                self,
+                message="Load TIM Heatsink Geometry",
+                defaultDir=default_dir,
+                wildcard=wildcard,
+                style=style,
+            )
+            try:
+                if dlg.ShowModal() != wx.ID_OK:
+                    return
+                in_path = dlg.GetPath()
+            finally:
+                dlg.Destroy()
+            try:
+                data = api.load_heatsink_geometry(in_path)
+            except (FileNotFoundError, OSError, ValueError) as exc:
+                wx.MessageBox(f"Failed to load heatsink geometry:\n{exc}", "FabThermSim Error")
+                return
+            self._regions = [copy.deepcopy(r) for r in data["heatsink_regions"]]
+            self._heatsink_side = data["heatsink_side"]
+            if hasattr(self, "heatsink_side_choice"):
+                self.heatsink_side_choice.SetSelection(
+                    _heatsink_side_index(self._heatsink_side)
+                )
             self._render_regions()
 
         def _on_ok(self, event: Any) -> None:
@@ -1298,14 +1432,20 @@ def create_main_frame_class(wx: Any) -> type:
                 self.controller.set_heatsink_regions(regions)
                 self.refresh_summary(fit_board=False)
 
-        def load_board_file(self, path: str) -> bool:
+        def load_board_file(
+            self,
+            path: str,
+            *,
+            heatsink_regions: Optional[Sequence[api.HeatsinkRegionInput]] = None,
+            heatsink_side: Optional[str] = None,
+        ) -> bool:
             """Load ``path`` via controller, showing a message box on failure."""
             try:
                 self.controller.load_file(
                     path,
-                    heatsink_regions=self.controller.heatsink_regions or None,
+                    heatsink_regions=heatsink_regions,
                     stackup_override=self.controller.stackup_override,
-                    heatsink_side=self.controller.heatsink_side,
+                    heatsink_side=heatsink_side,
                 )
                 self.refresh_summary()
                 return True
@@ -1334,8 +1474,9 @@ def create_main_frame_class(wx: Any) -> type:
                 path = dlg.GetPath()
             finally:
                 dlg.Destroy()
-            # Clear previous custom heatsink regions and selection when switching boards
+            # Reset in-memory custom heatsink state so the newly opened board can restore its own sidecar
             self.controller.heatsink_regions = []
+            self.controller.heatsink_side = "bottom"
             self.controller.selection_state = None
             self.load_board_file(path)
 
@@ -1356,6 +1497,7 @@ def create_main_frame_class(wx: Any) -> type:
                 board_bbox_mm=bbox_tuple,
                 native_eco1_count=int(summary.get("native_eco1_count", 0)),
                 initial_heatsink_side=self.controller.heatsink_side,
+                board_path=self.controller.board_path,
             )
             try:
                 if dlg.ShowModal() != wx.ID_OK:
@@ -1409,7 +1551,7 @@ def launch_gui(
     board_path: Optional[Union[str, Path]] = None,
     heatsink_regions: Optional[Sequence[api.HeatsinkRegionInput]] = None,
     stackup_override: Optional[Dict[str, Any]] = None,
-    heatsink_side: str = "bottom",
+    heatsink_side: Optional[str] = None,
     *,
     wx_module: Optional[Any] = None,
     start_mainloop: bool = True,
@@ -1425,7 +1567,9 @@ def launch_gui(
     stackup_override : dict, optional
         Optional stackup overrides.
     heatsink_side : str, optional
-        Heatsink attachment side (``'bottom'`` or ``'top'``).
+        Heatsink attachment side (``'bottom'`` or ``'top'``). When ``None``
+        and ``board_path`` has a ``.fabthermsim.json`` sidecar, that saved
+        side is restored automatically.
     wx_module : module, optional
         Optional ``wx`` module injection (used in unit tests).
     start_mainloop : bool, optional
@@ -1447,16 +1591,31 @@ def launch_gui(
         app = wx.App(False)
 
     controller = StandaloneThermalController(wx_module=wx)
-    controller.set_heatsink_side(heatsink_side)
-    if heatsink_regions:
-        controller.heatsink_regions = api.normalize_heatsink_regions(heatsink_regions)
+    explicit_regions = (
+        api.normalize_heatsink_regions(heatsink_regions)
+        if heatsink_regions is not None
+        else None
+    )
+    explicit_side = (
+        normalize_heatsink_side(heatsink_side)
+        if heatsink_side is not None
+        else None
+    )
+    if explicit_side is not None:
+        controller.set_heatsink_side(explicit_side)
+    if explicit_regions:
+        controller.heatsink_regions = explicit_regions
     if stackup_override:
         controller.stackup_override = dict(stackup_override)
 
     FrameCls = create_main_frame_class(wx)
     frame = FrameCls(controller)
     if board_path is not None:
-        frame.load_board_file(str(board_path))
+        frame.load_board_file(
+            str(board_path),
+            heatsink_regions=explicit_regions,
+            heatsink_side=explicit_side,
+        )
     frame.Show()
 
     if start_mainloop:
@@ -1477,6 +1636,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="Optional IPC-2581 (.xml, .cvg, .zip) file to open on startup.",
     )
     parser.add_argument(
+        "--heatsink-file",
+        metavar="PATH",
+        help="Load saved TIM heatsink regions and side from a .fabthermsim.json file.",
+    )
+    parser.add_argument(
         "--heatsink-rect",
         action="append",
         metavar="X,Y,W,H",
@@ -1491,25 +1655,28 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--heatsink-side",
         choices=("bottom", "top"),
-        default="bottom",
-        help="Heatsink attachment side: 'bottom' (B.Cu, default) or 'top' (F.Cu).",
+        default=None,
+        help="Heatsink attachment side: 'bottom' (B.Cu) or 'top' (F.Cu).",
     )
     args = parser.parse_args(argv)
 
     regions: Optional[List[Dict[str, Any]]] = None
-    if args.heatsink_rect or args.heatsink_poly:
-        from .cli import _CliUsageError, _parse_heatsink_regions
+    eff_side: Optional[str] = args.heatsink_side
+    if args.heatsink_file or args.heatsink_rect or args.heatsink_poly:
+        from .cli import _CliUsageError, _parse_heatsink_inputs
 
         try:
-            regions = _parse_heatsink_regions(args)
+            regions, file_side = _parse_heatsink_inputs(args)
         except _CliUsageError as exc:
             sys.stderr.write(f"Error: {exc}\n")
             return 2
+        if eff_side is None and file_side is not None:
+            eff_side = file_side
 
     return launch_gui(
         board_path=args.board,
         heatsink_regions=regions,
-        heatsink_side=args.heatsink_side,
+        heatsink_side=eff_side,
     )
 
 

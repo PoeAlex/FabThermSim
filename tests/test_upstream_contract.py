@@ -8,10 +8,14 @@ or adapter incompatibilities before shipping.
 from __future__ import annotations
 
 import ast
+import importlib
+import importlib.machinery
 import inspect
 import math
+import os
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -53,10 +57,12 @@ from fabthermsim.upstream_bridge import (
     get_native_core,
     get_simulation_core,
     get_stackup_parser,
+    get_thermal_plugin,
     get_thermal_report,
     get_upstream_dir,
     get_upstream_module,
     get_visualization,
+    init_upstream,
 )
 
 
@@ -355,3 +361,83 @@ def test_board_adapter_duck_typing_and_end_to_end_contract(tmp_path: Path):
     assert Path(res["artifacts"]["heatmap_png"]).is_file()
     assert Path(res["artifacts"]["preview_png"]).is_file()
     assert Path(res["artifacts"]["report_html"]).is_file()
+
+
+def test_compact_operator_identity_preserved_after_init_upstream(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Ensure ``_ORIG_BUILD_STRUCTURED_OPERATOR`` stays aligned with wrapped builders.
+
+    Regression test for Compact-Low-RAM-v4 deactivation in GUI/headless modes:
+    if ``upstream_bridge`` wraps ``build_structured_operator`` without updating
+    ``_ORIG_BUILD_STRUCTURED_OPERATOR``, ``use_compact_uniform`` becomes ``False``.
+    """
+    class _DummyBase:
+        def __init__(self, *args, **kwargs):
+            pass
+
+    class _DummyAdv:
+        HyperlinkCtrl = _DummyBase
+
+    stub_wx = SimpleNamespace(
+        __spec__=importlib.machinery.ModuleSpec("wx", loader=None),
+        Dialog=_DummyBase,
+        Frame=_DummyBase,
+        Panel=_DummyBase,
+        Window=_DummyBase,
+        ID_OK=5100,
+        ID_CANCEL=5101,
+        DEFAULT_DIALOG_STYLE=0,
+        RESIZE_BORDER=0,
+        adv=_DummyAdv,
+    )
+    monkeypatch.setitem(sys.modules, "wx", stub_wx)
+    monkeypatch.setitem(sys.modules, "wx.adv", _DummyAdv)
+    monkeypatch.setenv("THERMALSIM_HEADLESS", "0")
+
+    upstream_mod_names = [
+        name
+        for name in list(sys.modules)
+        if name == "KiCad_Thermal_Sim" or name.startswith("KiCad_Thermal_Sim.")
+    ]
+    saved_mods = {name: sys.modules.pop(name) for name in upstream_mod_names}
+
+    try:
+        # 1. GUI init order: init_upstream(headless=False) imports thermal_plugin via __init__.py
+        init_upstream(headless=False, force_shim=True)
+        tp_mod = get_thermal_plugin()
+        hapi_mod = get_headless_api()
+        assert tp_mod.build_structured_operator is tp_mod._ORIG_BUILD_STRUCTURED_OPERATOR
+        assert tp_mod.build_heatsink_model is tp_mod._ORIG_BUILD_HEATSINK_MODEL
+        assert hapi_mod.build_structured_operator is hapi_mod._ORIG_BUILD_STRUCTURED_OPERATOR
+        assert hapi_mod.build_heatsink_model is hapi_mod._ORIG_BUILD_HEATSINK_MODEL
+
+        # 2. Headless-first order, then thermal_plugin imported later
+        for name in list(sys.modules):
+            if name == "KiCad_Thermal_Sim" or name.startswith("KiCad_Thermal_Sim."):
+                sys.modules.pop(name, None)
+        monkeypatch.setenv("THERMALSIM_HEADLESS", "1")
+        init_upstream(headless=True, force_shim=True)
+        hapi_mod = get_headless_api()
+        tp_mod = get_thermal_plugin()
+        assert tp_mod.build_structured_operator is tp_mod._ORIG_BUILD_STRUCTURED_OPERATOR
+        assert tp_mod.build_heatsink_model is tp_mod._ORIG_BUILD_HEATSINK_MODEL
+        assert hapi_mod.build_structured_operator is hapi_mod._ORIG_BUILD_STRUCTURED_OPERATOR
+
+        # 3. thermal_plugin imported BEFORE thermal_solver patching runs
+        for name in list(sys.modules):
+            if name == "KiCad_Thermal_Sim" or name.startswith("KiCad_Thermal_Sim."):
+                sys.modules.pop(name, None)
+        upstream_parent = str(get_upstream_dir().parent)
+        if upstream_parent not in sys.path:
+            sys.path.insert(0, upstream_parent)
+        importlib.import_module("KiCad_Thermal_Sim.thermal_plugin")
+        init_upstream(headless=False, force_shim=True)
+        tp_mod = sys.modules["KiCad_Thermal_Sim.thermal_plugin"]
+        assert tp_mod.build_structured_operator is tp_mod._ORIG_BUILD_STRUCTURED_OPERATOR
+        assert tp_mod.build_heatsink_model is tp_mod._ORIG_BUILD_HEATSINK_MODEL
+    finally:
+        for name in list(sys.modules):
+            if name == "KiCad_Thermal_Sim" or name.startswith("KiCad_Thermal_Sim."):
+                sys.modules.pop(name, None)
+        sys.modules.update(saved_mods)

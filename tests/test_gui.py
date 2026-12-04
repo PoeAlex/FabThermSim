@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from fabthermsim import gui, pcbnew_shim
@@ -1186,8 +1187,8 @@ def test_gui_engine_status_native_v4_and_fallback(
         gui.upstream_bridge,
         "get_upstream_info",
         lambda: {
-            "plugin_version": "0.5.3",
-            "git_commit": "32e8028",
+            "plugin_version": "0.5.4",
+            "git_commit": "b799730",
             "pcbnew_shim_active": True,
             "capabilities": {
                 "has_native_core": True,
@@ -1229,8 +1230,8 @@ def test_gui_engine_status_native_v4_and_fallback(
         gui.upstream_bridge,
         "get_upstream_info",
         lambda: {
-            "plugin_version": "0.5.3",
-            "git_commit": "32e8028",
+            "plugin_version": "0.5.4",
+            "git_commit": "b799730",
             "pcbnew_shim_active": True,
             "capabilities": {
                 "has_native_core": False,
@@ -1256,3 +1257,230 @@ def test_gui_engine_status_native_v4_and_fallback(
     )
     assert "NumPy/SciPy fallback" in frame_fallback.status_text
     frame_fallback._on_close(None)
+
+
+def test_gui_simulation_uses_compact_operator_for_bottom_and_top_heatsink_side(
+    fake_wx: _FakeWx, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify GUI ``fast_native`` runs use ``CompactStructuredThermalOperator`` for both sides."""
+    def _make_sym_board_xml(path: Path, pad_layer: str) -> Path:
+        mirror_attr = ' mirror="true"' if pad_layer == "B.Cu" else ""
+        xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<IPC-2581 xmlns="http://webstds.ipc.org/2581" revision="C">
+  <Content roleRef="Owner">
+    <FunctionMode mode="ASSEMBLY"/>
+    <StepRef name="SYM_GUI"/>
+    <DictionaryStandard units="MILLIMETER">
+      <EntryStandard id="PAD_HEAT"><RectCenter width="4.0" height="4.0"/></EntryStandard>
+    </DictionaryStandard>
+  </Content>
+  <Ecad name="Design">
+    <CadHeader units="MILLIMETER"/>
+    <CadData>
+      <Layer name="F.Cu" layerFunction="CONDUCTOR" polarity="POSITIVE" side="TOP"/>
+      <Layer name="DIEL" layerFunction="DIELCORE" polarity="POSITIVE" side="INTERNAL"/>
+      <Layer name="B.Cu" layerFunction="CONDUCTOR" polarity="POSITIVE" side="BOTTOM"/>
+      <Stackup name="Stack2L" overallThickness="1.0">
+        <StackupGroup name="Core" thickness="1.0">
+          <StackupLayer layerOrGroupRef="F.Cu" thickness="0.035" sequence="1"/>
+          <StackupLayer layerOrGroupRef="DIEL" thickness="0.930" sequence="2"/>
+          <StackupLayer layerOrGroupRef="B.Cu" thickness="0.035" sequence="3"/>
+        </StackupGroup>
+      </Stackup>
+      <Step name="SYM_GUI" type="BOARD">
+        <Profile><Contour><Polygon>
+          <PolyBegin x="0.0" y="0.0"/>
+          <PolyStepSegment x="24.0" y="0.0"/>
+          <PolyStepSegment x="24.0" y="24.0"/>
+          <PolyStepSegment x="0.0" y="24.0"/>
+        </Polygon></Contour></Profile>
+        <Component refDes="U1" packageRef="PKG" layerRef="{pad_layer}" mountType="SMT"{mirror_attr}>
+          <Location x="12.0" y="12.0"/>
+        </Component>
+        <LayerFeature layerRef="{pad_layer}">
+          <Set net="HEAT" polarity="POSITIVE" padUsage="TOEPRINT">
+            <Pad>
+              <Location x="12.0" y="12.0"/>
+              <StandardPrimitiveRef id="PAD_HEAT"/>
+              <PinRef componentRef="U1" pin="1"/>
+            </Pad>
+          </Set>
+        </LayerFeature>
+      </Step>
+    </CadData>
+  </Ecad>
+</IPC-2581>
+"""
+        path.write_text(xml, encoding="utf-8")
+        return path
+
+    ctrl = gui.StandaloneThermalController(wx_module=fake_wx)
+    tp_mod = ctrl._thermal_plugin_mod
+    assert tp_mod.build_structured_operator is tp_mod._ORIG_BUILD_STRUCTURED_OPERATOR
+    assert tp_mod.build_heatsink_model is tp_mod._ORIG_BUILD_HEATSINK_MODEL
+    assert tp_mod.CompactStructuredThermalOperator is not None
+
+    recorded = {}
+    orig_mf = tp_mod.run_simulation_matrix_free
+
+    def _spy_mf(config, operator, *args, **kwargs):
+        res = orig_mf(config, operator, *args, **kwargs)
+        recorded[ctrl.heatsink_side] = {
+            "operator": operator,
+            "T": np.array(res.T, dtype=np.float64, copy=True),
+        }
+        return res
+
+    monkeypatch.setattr(tp_mod, "run_simulation_matrix_free", _spy_mf)
+
+    hs_rect = [{"x_mm": 4.0, "y_mm": -20.0, "width_mm": 16.0, "height_mm": 16.0}]
+    for side, pad_layer, h_top, h_bot in (
+        ("bottom", "F.Cu", 10.0, 5.0),
+        ("top", "B.Cu", 5.0, 10.0),
+    ):
+        board_xml = _make_sym_board_xml(tmp_path / f"sym_{side}.xml", pad_layer)
+        ctrl.load_file(board_xml, heatsink_regions=hs_rect, heatsink_side=side)
+        dlg = ctrl.open_settings_dialog()
+        pad_desc = dict(ctrl.board_pads[0])
+        pad_desc["power"] = "2.0"
+        dlg.power_pads = [pad_desc]
+        dlg._power_pads_edited = True
+        out_dir = tmp_path / f"gui_compact_{side}"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        dlg.output_dir_input.SetValue(str(out_dir))
+        values = dlg.get_values()
+        assert values is not None
+        values.update({
+            "compute_engine": "fast_native",
+            "steady_state": True,
+            "res": 1.0,
+            "amb": 25.0,
+            "h_conv": h_top,
+            "h_conv_bottom": h_bot,
+            "use_heatsink": True,
+            "pad_sink_mode": "heatsink",
+            "heatsink_rth_kw": 3.0,
+            "pad_k": 3.0,
+            "pad_th": 1.0,
+            "pad_contact_factor": 0.4,
+            "heatsink_side": side,
+        })
+        dlg.run_callback(values)
+        assert ctrl.plugin.operator_cache.key.endswith(":compact_uniform")
+        assert isinstance(
+            ctrl.plugin.operator_cache.value[1],
+            tp_mod.CompactStructuredThermalOperator,
+        )
+        assert isinstance(
+            recorded[side]["operator"],
+            tp_mod.CompactStructuredThermalOperator,
+        )
+        dlg.close_callback()
+
+    # Verify exact Z-mirror symmetry (< 1e-4 C) on the GUI Compact v4 path
+    t_bot = recorded["bottom"]["T"]
+    t_top = recorded["top"]["T"]
+    assert float(np.max(np.abs(t_top[::-1] - t_bot))) < 1e-4
+
+
+def test_gui_heatsink_sidecar_autoload_autosave_save_load_and_run_copy(
+    fake_wx: _FakeWx, gui_board_xml: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify GUI sidecar auto-save/auto-load, Save/Load dialog buttons, read-only dir safety, and run copy."""
+    from fabthermsim import api
+
+    sidecar_path = api.default_heatsink_sidecar_path(gui_board_xml)
+    assert not sidecar_path.exists()
+
+    ctrl = gui.StandaloneThermalController(wx_module=fake_wx)
+    ctrl.load_file(gui_board_xml)
+
+    # 1. Drawing/setting heatsink regions & heatsink_side auto-saves <board_stem>.fabthermsim.json
+    mixed_regions = [
+        {"x_mm": 4.0, "y_mm": -26.0, "width_mm": 12.0, "height_mm": 8.0},
+        {"kind": "polygon", "points_mm": [[18.0, -25.0], [34.0, -25.0], [34.0, -10.0], [18.0, -10.0]]},
+    ]
+    ctrl.set_heatsink_side("top")
+    ctrl.set_heatsink_regions(mixed_regions)
+    assert sidecar_path.is_file()
+    saved = api.load_heatsink_geometry(sidecar_path)
+    assert saved["heatsink_side"] == "top"
+    assert saved["heatsink_regions"] == mixed_regions
+
+    # 2. Reloading the same board in a fresh controller automatically restores regions & side
+    ctrl2 = gui.StandaloneThermalController(wx_module=fake_wx)
+    summary2 = ctrl2.load_file(gui_board_xml)
+    assert summary2["heatsink_side"] == "top"
+    assert summary2["custom_heatsink_count"] == 2
+    assert ctrl2.heatsink_regions == mixed_regions
+    assert ctrl2.heatsink_side == "top"
+
+    # Also verify launch_gui without explicit heatsink args restores the sidecar
+    rc = gui.launch_gui(board_path=gui_board_xml, wx_module=fake_wx, start_mainloop=False)
+    assert rc == 0
+
+    # 3. HeatsinkRegionsDialog Save... & Load... JSON round-trip
+    HsDialog = gui.create_heatsink_regions_dialog_class(fake_wx)
+    export_path = tmp_path / "custom_tim_variant.fabthermsim.json"
+    hs_dlg = HsDialog(
+        None,
+        initial_regions=mixed_regions,
+        board_bbox_mm=(0.0, -30.0, 40.0, 30.0),
+        native_eco1_count=0,
+        initial_heatsink_side="top",
+        board_path=str(gui_board_xml),
+    )
+    _FakeWx.FileDialog.next_path = str(export_path)
+    _FakeWx.FileDialog.next_modal = _FakeWx.ID_OK
+    hs_dlg._on_save_json(None)
+    assert export_path.is_file()
+
+    # Clear dialog state, then Load... back from export_path
+    hs_dlg._on_clear_all(None)
+    hs_dlg.heatsink_side_choice.SetSelection(0)
+    assert hs_dlg.get_regions() == []
+    assert hs_dlg.get_heatsink_side() == "bottom"
+
+    _FakeWx.FileDialog.next_path = str(export_path)
+    _FakeWx.FileDialog.next_modal = _FakeWx.ID_OK
+    hs_dlg._on_load_json(None)
+    assert hs_dlg.get_regions() == mixed_regions
+    assert hs_dlg.get_heatsink_side() == "top"
+    hs_dlg.Destroy()
+
+    # 4. Read-only board directory (OSError/PermissionError) must never crash GUI controller
+    def _raise_readonly(*args, **kwargs):
+        raise PermissionError("Read-only directory")
+
+    monkeypatch.setattr(api, "save_heatsink_geometry", _raise_readonly)
+    ctrl2.add_heatsink_region({"x_mm": 1.0, "y_mm": -5.0, "width_mm": 3.0, "height_mm": 3.0})
+    assert len(ctrl2.heatsink_regions) == 3
+    monkeypatch.undo()
+
+    # 5. GUI simulation run archives heatsink_geometry.json inside run_dir
+    dlg = ctrl2.open_settings_dialog()
+    u1_37 = next(p for p in ctrl2.board_pads if "U1-37" in p["name"])
+    u1_37 = dict(u1_37)
+    u1_37["power"] = "2.0"
+    dlg.power_pads = [u1_37]
+    dlg._power_pads_edited = True
+    out_dir = tmp_path / "gui_persist_run"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dlg.output_dir_input.SetValue(str(out_dir))
+    vals = dlg.get_values()
+    assert vals is not None
+    vals.update({
+        "compute_engine": "fast_native",
+        "steady_state": True,
+        "res": 1.0,
+        "use_heatsink": True,
+        "pad_sink_mode": "heatsink",
+    })
+    dlg.run_callback(vals)
+    run_dir = Path(ctrl2.plugin.last_artifacts.run_dir)
+    run_hs_json = run_dir / "heatsink_geometry.json"
+    assert run_hs_json.is_file()
+    archived = api.load_heatsink_geometry(run_hs_json)
+    assert archived["heatsink_side"] == "top"
+    assert len(archived["heatsink_regions"]) == 3
+    dlg.close_callback()

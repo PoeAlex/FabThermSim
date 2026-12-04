@@ -8,6 +8,7 @@ stackup overrides while keeping the upstream submodule completely unmodified.
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -226,6 +227,68 @@ def normalize_heatsink_side(value: Any = None) -> str:
         If ``value`` is not ``"bottom"`` or ``"top"``.
     """
     return upstream_bridge.normalize_heatsink_side(value)
+
+
+def default_heatsink_sidecar_path(board_path: Union[str, Path]) -> Path:
+    """Return the per-board TIM heatsink sidecar path (``<board_stem>.fabthermsim.json``)."""
+    path_obj = Path(str(board_path))
+    return path_obj.parent / f"{path_obj.stem}.fabthermsim.json"
+
+
+def save_heatsink_geometry(
+    path: Union[str, Path],
+    heatsink_regions: Optional[Sequence[HeatsinkRegionInput]],
+    heatsink_side: str = "bottom",
+    board_name: str = "",
+) -> Path:
+    """Validate and save TIM heatsink geometry and side to a JSON file."""
+    out_path = Path(str(path))
+    norm_regions = normalize_heatsink_regions(heatsink_regions)
+    norm_side = normalize_heatsink_side(heatsink_side)
+    payload: Dict[str, Any] = {
+        "schema_version": 1,
+        "board_name": str(board_name or ""),
+        "heatsink_side": norm_side,
+        "heatsink_regions": norm_regions,
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return out_path
+
+
+def load_heatsink_geometry(path: Union[str, Path]) -> Dict[str, Any]:
+    """Load and validate a TIM heatsink geometry JSON sidecar file."""
+    in_path = Path(str(path))
+    if not in_path.is_file():
+        raise FileNotFoundError(f"Heatsink geometry file not found: {in_path}")
+    try:
+        raw_text = in_path.read_text(encoding="utf-8")
+        data = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in heatsink geometry file '{in_path}': {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"Heatsink geometry file '{in_path}' must contain a JSON object.")
+
+    schema_ver = data.get("schema_version", 1)
+    if schema_ver != 1:
+        raise ValueError(
+            f"Unsupported heatsink geometry schema_version {schema_ver!r} in '{in_path}'; expected 1."
+        )
+
+    raw_regions = data.get("heatsink_regions", [])
+    if raw_regions is None:
+        raw_regions = []
+    if not isinstance(raw_regions, list):
+        raise ValueError(f"Field 'heatsink_regions' in '{in_path}' must be a JSON array.")
+
+    norm_regions = normalize_heatsink_regions(raw_regions)
+    norm_side = normalize_heatsink_side(data.get("heatsink_side"))
+    return {
+        "schema_version": 1,
+        "board_name": str(data.get("board_name") or ""),
+        "heatsink_side": norm_side,
+        "heatsink_regions": norm_regions,
+    }
 
 
 def _prepare_board_and_config(
@@ -447,7 +510,7 @@ def run_simulation(
         heatsink_side=heatsink_side,
     )
     hapi = upstream_bridge.get_headless_api()
-    return hapi.run_headless_simulation(
+    result = hapi.run_headless_simulation(
         board,
         effective_cfg,
         out_dir=out_dir,
@@ -456,6 +519,26 @@ def run_simulation(
         refill_zones=refill_zones,
         cached_context=cached_context,
     )
+    if out_dir is not None and result.get("status") != "validation_error":
+        eff_regions = list(getattr(board, "_fabthermsim_heatsink_regions", []) or [])
+        eff_side = str(effective_cfg.get("heatsink_side", "bottom"))
+        if eff_regions or eff_side != "bottom":
+            board_name = ""
+            if isinstance(board_or_path, (str, Path)):
+                board_name = Path(str(board_or_path)).name
+            elif hasattr(board, "GetFileName"):
+                fname = str(board.GetFileName() or "")
+                board_name = Path(fname).name if fname else ""
+            try:
+                save_heatsink_geometry(
+                    Path(out_dir) / "heatsink_geometry.json",
+                    eff_regions,
+                    heatsink_side=eff_side,
+                    board_name=board_name,
+                )
+            except OSError:
+                pass
+    return result
 
 
 def run_parameter_sweep(
@@ -549,6 +632,9 @@ def get_upstream_info() -> Dict[str, Any]:
 __all__ = [
     "HeatsinkRegionInput",
     "normalize_heatsink_side",
+    "default_heatsink_sidecar_path",
+    "save_heatsink_geometry",
+    "load_heatsink_geometry",
     "heatsink_region_bbox_mm",
     "heatsink_region_area_mm2",
     "normalize_heatsink_regions",

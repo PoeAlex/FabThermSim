@@ -245,9 +245,9 @@ def pwl_csv(tmp_path: Path) -> Path:
 
 
 def test_package_exports_and_upstream_info():
-    assert fabthermsim.__version__ == "0.1.2"
+    assert fabthermsim.__version__ == "0.1.3"
     info = api.get_upstream_info()
-    assert info["plugin_version"] == "0.5.3"
+    assert info["plugin_version"] == "0.5.4"
     assert info["pcbnew_shim_active"] is True
     assert info["capabilities"]["has_numpy"] is True
     assert info["capabilities"]["has_scipy"] is True
@@ -437,7 +437,7 @@ def test_cli_commands_and_exit_codes(
     assert rc == 0
     sync_payload = json.loads(capsys.readouterr().out)
     assert sync_payload["command"] == "sync-info"
-    assert sync_payload["plugin_version"] == "0.5.3"
+    assert sync_payload["plugin_version"] == "0.5.4"
 
     # 2. inspect
     rc = cli.main(["inspect", str(board_xml)])
@@ -878,5 +878,170 @@ def test_heatsink_side_api_cli_asymmetric_convection_and_sweep(tmp_path: Path, c
         assert called["heatsink_side"] == "top"
     finally:
         gui_mod.launch_gui = orig_launch
+
+
+def test_heatsink_persistence_helpers_cli_flag_and_run_output_copy(
+    board_xml: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    """Verify .fabthermsim.json helpers, --heatsink-file CLI overrides, and heatsink_geometry.json output."""
+    sidecar = api.default_heatsink_sidecar_path(board_xml)
+    assert sidecar == board_xml.parent / "sample_board.fabthermsim.json"
+
+    mixed_regions = [
+        {"x_mm": 2.0, "y_mm": -28.0, "width_mm": 8.0, "height_mm": 6.0},
+        {
+            "kind": "polygon",
+            "points_mm": [[15.0, -25.0], [33.0, -25.0], [33.0, -5.0], [15.0, -5.0]],
+        },
+    ]
+    written = api.save_heatsink_geometry(
+        sidecar,
+        mixed_regions,
+        heatsink_side="top",
+        board_name=board_xml.name,
+    )
+    assert written == sidecar
+    payload = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert payload["schema_version"] == 1
+    assert payload["board_name"] == "sample_board.xml"
+    assert payload["heatsink_side"] == "top"
+    assert len(payload["heatsink_regions"]) == 2
+
+    loaded = api.load_heatsink_geometry(sidecar)
+    assert loaded["heatsink_side"] == "top"
+    assert loaded["heatsink_regions"] == mixed_regions
+
+    # Invalid JSON / unsupported schema / bad regions raise ValueError
+    bad_json = tmp_path / "bad.fabthermsim.json"
+    bad_json.write_text("{not valid json", encoding="utf-8")
+    with pytest.raises(ValueError):
+        api.load_heatsink_geometry(bad_json)
+
+    bad_ver = tmp_path / "bad_ver.fabthermsim.json"
+    bad_ver.write_text('{"schema_version": 99, "heatsink_regions": []}', encoding="utf-8")
+    with pytest.raises(ValueError):
+        api.load_heatsink_geometry(bad_ver)
+
+    # CLI inspect with --heatsink-file loads regions & side
+    rc_insp = cli.main(["inspect", str(board_xml), "--heatsink-file", str(sidecar)])
+    assert rc_insp == 0
+    insp_json = json.loads(capsys.readouterr().out)
+    assert insp_json["thermal_pad_eco1"]["present"] is True
+    assert insp_json["thermal_pad_eco1"]["shape_count"] == 2
+
+    # CLI validate with --heatsink-file + extra --heatsink-rect + --heatsink-side bottom override
+    rc_val = cli.main(
+        [
+            "validate",
+            str(board_xml),
+            "--pad",
+            "U1.37=2.0W",
+            "--heatsink-file",
+            str(sidecar),
+            "--heatsink-rect",
+            "10,-10,5,5",
+            "--heatsink-side",
+            "bottom",
+        ]
+    )
+    assert rc_val == 0
+    val_json = json.loads(capsys.readouterr().out)
+    assert val_json["valid"] is True
+    assert val_json["normalized_config"]["heatsink_side"] == "bottom"
+    assert val_json["normalized_config"]["use_heatsink"] is True
+
+    # Missing --heatsink-file -> exit code 2
+    rc_missing = cli.main(
+        ["run", str(board_xml), "--pad", "U1.37=2W", "--heatsink-file", str(tmp_path / "nope.json")]
+    )
+    assert rc_missing == 2
+    capsys.readouterr()
+
+    # CLI run with --heatsink-file writes heatsink_geometry.json into out_dir
+    out_run = tmp_path / "run_with_hs_file"
+    rc_run = cli.main(
+        [
+            "run",
+            str(board_xml),
+            "--pad",
+            "U1.37=2.5W",
+            "--heatsink-file",
+            str(sidecar),
+            "--sink-mode",
+            "heatsink",
+            "--heatsink-rth",
+            "3.0",
+            "--res",
+            "1.0",
+            "--no-plots",
+            "--no-html",
+            "--out",
+            str(out_run),
+        ]
+    )
+    assert rc_run == 0
+    run_json = json.loads(capsys.readouterr().out)
+    assert run_json["status"] == "ok"
+    assert run_json["heatsink"]["enabled"] is True
+    assert run_json["heatsink_side"] == "top"
+    archived_hs = out_run / "heatsink_geometry.json"
+    assert archived_hs.is_file()
+    archived_data = api.load_heatsink_geometry(archived_hs)
+    assert archived_data["heatsink_side"] == "top"
+    assert archived_data["heatsink_regions"] == mixed_regions
+
+    # CLI sweep with --heatsink-file preserves sidecar side & regions
+    out_sweep = tmp_path / "sweep_with_hs_file"
+    rc_sweep = cli.main(
+        [
+            "sweep",
+            str(board_xml),
+            "--pad",
+            "U1.37=2.0W",
+            "--heatsink-file",
+            str(sidecar),
+            "--param",
+            "h_conv",
+            "--values",
+            "10,20",
+            "--res",
+            "1.0",
+            "--out",
+            str(out_sweep),
+        ]
+    )
+    assert rc_sweep == 0
+    sweep_json = json.loads(capsys.readouterr().out)
+    assert sweep_json["status"] == "ok"
+
+    # CLI gui with --heatsink-file passes loaded regions & side to gui.launch_gui
+    from fabthermsim import gui as gui_mod
+
+    gui_called: dict = {}
+
+    def _spy_gui(board_path=None, heatsink_regions=None, stackup_override=None, heatsink_side=None):
+        gui_called["board_path"] = board_path
+        gui_called["heatsink_regions"] = heatsink_regions
+        gui_called["heatsink_side"] = heatsink_side
+        return 0
+
+    orig_launch_2 = gui_mod.launch_gui
+    gui_mod.launch_gui = _spy_gui
+    try:
+        rc_gui2 = cli.main(
+            [
+                "gui",
+                str(board_xml),
+                "--heatsink-file",
+                str(sidecar),
+                "--heatsink-rect",
+                "1,-5,4,4",
+            ]
+        )
+        assert rc_gui2 == 0
+        assert gui_called["heatsink_side"] == "top"
+        assert len(gui_called["heatsink_regions"]) == 3
+    finally:
+        gui_mod.launch_gui = orig_launch_2
 
 

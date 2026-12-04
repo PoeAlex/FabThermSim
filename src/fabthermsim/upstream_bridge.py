@@ -606,15 +606,51 @@ def _propagate_symbol(
             if current is orig_fn or not getattr(current, "_fabthermsim_side_wrapper", False):
                 setattr(loaded, attr_name, wrapper_fn)
         if orig_alias_attr and hasattr(loaded, orig_alias_attr):
-            if getattr(loaded, orig_alias_attr) is orig_fn:
+            alias_val = getattr(loaded, orig_alias_attr)
+            if (
+                alias_val is orig_fn
+                or (
+                    getattr(loaded, attr_name, None) is wrapper_fn
+                    and not getattr(alias_val, "_fabthermsim_side_wrapper", False)
+                )
+            ):
                 setattr(loaded, orig_alias_attr, wrapper_fn)
+
+
+def _sync_thermal_solver_exports(
+    ts_mod: ModuleType,
+    mod_names: Sequence[str] = ("headless_api", "thermal_plugin"),
+) -> None:
+    """Propagate wrapped ``thermal_solver`` symbols to unpatched loaded modules."""
+    exports = getattr(ts_mod, "_fabthermsim_wrapped_exports", None)
+    if not exports:
+        return
+    target_names = [
+        name
+        for name in mod_names
+        if (loaded := sys.modules.get(f"{_UPSTREAM_PKG}.{name}")) is not None
+        and not getattr(loaded, "_fabthermsim_side_patched", False)
+    ]
+    if not target_names:
+        return
+    for attr_name, orig_fn, wrapper_fn, orig_alias_attr in exports:
+        _propagate_symbol(
+            target_names,
+            attr_name,
+            orig_fn,
+            wrapper_fn,
+            orig_alias_attr=orig_alias_attr,
+        )
 
 
 def _patch_thermal_solver_in_memory() -> None:
     """Wrap ``thermal_solver`` builders and solvers for exact Z-flipped top heatsinks."""
     ts_mod = importlib.import_module(f"{_UPSTREAM_PKG}.thermal_solver")
     if getattr(ts_mod, "_fabthermsim_side_patched", False):
+        _sync_thermal_solver_exports(ts_mod)
         return
+
+    wrapped_exports: List[Tuple[str, Any, Any, Optional[str]]] = []
 
     # 1. Operator & stiffness builders
     def _wrap_builder(orig_fn: Any, is_compact: bool) -> Any:
@@ -681,6 +717,9 @@ def _patch_thermal_solver_in_memory() -> None:
     if orig_build_compact is not None:
         w_compact = _wrap_builder(orig_build_compact, is_compact=True)
         ts_mod.build_compact_structured_operator = w_compact
+        wrapped_exports.append(
+            ("build_compact_structured_operator", orig_build_compact, w_compact, None)
+        )
         _propagate_symbol(
             ("headless_api", "thermal_plugin"),
             "build_compact_structured_operator",
@@ -691,6 +730,14 @@ def _patch_thermal_solver_in_memory() -> None:
     orig_build_structured = ts_mod.build_structured_operator
     w_structured = _wrap_builder(orig_build_structured, is_compact=False)
     ts_mod.build_structured_operator = w_structured
+    wrapped_exports.append(
+        (
+            "build_structured_operator",
+            orig_build_structured,
+            w_structured,
+            "_ORIG_BUILD_STRUCTURED_OPERATOR",
+        )
+    )
     _propagate_symbol(
         ("headless_api", "thermal_plugin"),
         "build_structured_operator",
@@ -702,6 +749,9 @@ def _patch_thermal_solver_in_memory() -> None:
     orig_build_stiffness = ts_mod.build_stiffness_matrix
     w_stiffness = _wrap_builder(orig_build_stiffness, is_compact=False)
     ts_mod.build_stiffness_matrix = w_stiffness
+    wrapped_exports.append(
+        ("build_stiffness_matrix", orig_build_stiffness, w_stiffness, None)
+    )
     _propagate_symbol(
         ("headless_api", "thermal_plugin"),
         "build_stiffness_matrix",
@@ -773,8 +823,10 @@ def _patch_thermal_solver_in_memory() -> None:
             has_snapshot=has_snap,
         )
         setattr(ts_mod, fn_name, w_solver)
+        wrapped_exports.append((fn_name, orig_solver, w_solver, None))
         _propagate_symbol(("headless_api", "thermal_plugin"), fn_name, orig_solver, w_solver)
 
+    ts_mod._fabthermsim_wrapped_exports = wrapped_exports  # type: ignore[attr-defined]
     ts_mod._fabthermsim_side_patched = True  # type: ignore[attr-defined]
 
 
@@ -832,8 +884,15 @@ def _patch_simulation_core_in_memory() -> None:
 
 def _patch_headless_api_and_plugin_in_memory() -> None:
     """Wrap ``headless_api`` and (if loaded) ``thermal_plugin`` for ``heatsink_side``."""
+    ts_mod = sys.modules.get(f"{_UPSTREAM_PKG}.thermal_solver")
+    if ts_mod is not None and getattr(ts_mod, "_fabthermsim_side_patched", False):
+        _sync_thermal_solver_exports(ts_mod)
+
     hapi_mod = sys.modules.get(f"{_UPSTREAM_PKG}.headless_api")
     if hapi_mod is not None and not getattr(hapi_mod, "_fabthermsim_side_patched", False):
+        if getattr(getattr(hapi_mod, "build_structured_operator", None), "_fabthermsim_side_wrapper", False):
+            if hasattr(hapi_mod, "_ORIG_BUILD_STRUCTURED_OPERATOR"):
+                hapi_mod._ORIG_BUILD_STRUCTURED_OPERATOR = hapi_mod.build_structured_operator  # type: ignore[attr-defined]
         orig_norm = hapi_mod.normalize_job_config
         orig_norm_sig = inspect.signature(orig_norm)
 
@@ -938,6 +997,9 @@ def _patch_headless_api_and_plugin_in_memory() -> None:
 
     tp_mod = sys.modules.get(f"{_UPSTREAM_PKG}.thermal_plugin")
     if tp_mod is not None and not getattr(tp_mod, "_fabthermsim_side_patched", False):
+        if getattr(getattr(tp_mod, "build_structured_operator", None), "_fabthermsim_side_wrapper", False):
+            if hasattr(tp_mod, "_ORIG_BUILD_STRUCTURED_OPERATOR"):
+                tp_mod._ORIG_BUILD_STRUCTURED_OPERATOR = tp_mod.build_structured_operator  # type: ignore[attr-defined]
         orig_cache_key = getattr(tp_mod, "_build_operator_cache_key", None)
         if orig_cache_key is not None:
             orig_ck_sig = inspect.signature(orig_cache_key)
@@ -1156,6 +1218,8 @@ def load_board(
         if heatsink_regions:
             for region in heatsink_regions:
                 board_or_path.add_heatsink_region(region)
+            existing = list(getattr(board_or_path, "_fabthermsim_heatsink_regions", []) or [])
+            setattr(board_or_path, "_fabthermsim_heatsink_regions", existing + list(heatsink_regions))
         if heatsink_side is not None:
             board_or_path.heatsink_side = normalize_heatsink_side(heatsink_side)
         return board_or_path
@@ -1163,12 +1227,15 @@ def load_board(
     eff_side = normalize_heatsink_side(heatsink_side)
 
     if isinstance(board_or_path, IPC2581Document):
-        return adapt_document_to_board(
+        board = adapt_document_to_board(
             board_or_path,
             heatsink_regions=heatsink_regions,
             stackup_override=stackup_override,
             heatsink_side=eff_side,
         )
+        if heatsink_regions:
+            setattr(board, "_fabthermsim_heatsink_regions", list(heatsink_regions))
+        return board
 
     path_obj = Path(str(board_or_path))
     if not path_obj.exists():
@@ -1176,12 +1243,15 @@ def load_board(
 
     if is_ipc2581_path(path_obj):
         doc = parse_ipc2581(path_obj)
-        return adapt_document_to_board(
+        board = adapt_document_to_board(
             doc,
             heatsink_regions=heatsink_regions,
             stackup_override=stackup_override,
             heatsink_side=eff_side,
         )
+        if heatsink_regions:
+            setattr(board, "_fabthermsim_heatsink_regions", list(heatsink_regions))
+        return board
 
     board = pcb.LoadBoard(str(path_obj))
     if heatsink_side is not None:

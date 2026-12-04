@@ -161,10 +161,10 @@ FabThermSim parses IPC-2581 (`.xml`, `.cvg`, `.zip`) board files directly and ru
 
 - **Pure IPC-2581 Input**: Loads `.xml`, `.cvg`, and `.zip` IPC-2581 boards with automatic stackup extraction and optional thickness overrides.
 - **Thermal & Electro-Thermal Solvers**:
-  - 2.5D multi-layer finite-difference thermal solver (steady-state and transient BDF2 with PWL power profiles)
-  - DC current-flow Joule heating solver (pad-to-pad flows, equipotential sharing, 2-pass electro-thermal coupling, via barrel diagnostics)
-  - Universal prebuilt Native C++/OpenMP v4 acceleration for Windows (`thermalsim_core.dll`), Linux (`libthermalsim_core.so`), and macOS Universal2 (`libthermalsim_core.dylib`), with automatic NumPy/SciPy fallback
-  - Top (`F.Cu`) or Bottom (`B.Cu`) heatsink side selection, rectangle & polygon thermal-pad boundaries, interactive HTML reports, PNG thermal/current-density plots, parameter sweeps, and run comparisons
+  - 2.5D multi-layer finite-difference thermal solver (steady-state and transient BDF2 with PWL power profiles, custom grids up to **400M** nodes)
+  - DC current-flow Joule heating solver (pad-to-pad flows, equipotential sharing, MG-PCG with >6 multigrid levels, 64-bit node keys, coarsest-level LU cap & SuperLU OOM guard for 80M+ node boards, 2-pass electro-thermal coupling, via barrel diagnostics)
+  - Universal prebuilt Native C++/OpenMP v4 acceleration for Windows (`thermalsim_core.dll`), Linux (`libthermalsim_core.so`), and macOS Universal2 (`libthermalsim_core.dylib`), with Compact-v4 Low-RAM operator support active in both CLI and GUI modes and automatic NumPy/SciPy fallback
+  - Top (`F.Cu`) or Bottom (`B.Cu`) heatsink side selection, rectangle & polygon thermal-pad boundaries with automatic `<board>.fabthermsim.json` sidecar persistence, `Save...`/`Load...` presets, `--heatsink-file`, per-run `heatsink_geometry.json` snapshots, interactive HTML reports, PNG thermal/current-density plots, parameter sweeps, and run comparisons
 - **Desktop GUI & CLI**: Includes both a standalone wxPython desktop application and a JSON-output command-line interface.
 
 ## Requirements
@@ -225,6 +225,10 @@ python3 FabThermSim.py run board.xml --steady-state --pad U1.37=2.5W \\
 python3 FabThermSim.py run board.xml --steady-state --pad U1.37=2.5W \\
   --use-heatsink --heatsink-poly "10,10;30,10;30,20;20,20;20,30;10,30" --out ./results
 
+# Reuse a saved TIM heatsink geometry file (<board>.fabthermsim.json)
+python3 FabThermSim.py run board.xml --steady-state --pad U1.37=2.5W \\
+  --heatsink-file board.fabthermsim.json --out ./results
+
 # Run a DC current-flow Joule heating simulation
 python3 FabThermSim.py run board.xml --steady-state --current-flow "J1.1->U1.1,U1.2:12A" --out ./results
 
@@ -243,9 +247,10 @@ In the desktop GUI, the main window displays the board/stackup summary on the le
 - **Navigation & Overlays**: Scroll wheel zooms at the cursor; middle-drag or right-drag pans; press `F` or double-click empty space to fit the board. Toggle `F.Cu`, inner layers (`In*`), `B.Cu`, `Vias`, component `Labels`, and `Heatsink` overlays, or filter/zoom by net and reference/pin.
 - **Direct Main-Board Pad Selection**: Click or drag a selection box on the main 2D board (hold `Shift` or `Ctrl` to add/toggle pads). Keep **Simulation Settings** open beside the main window and click **Add Selected** in **Heat Sources** or **Current Heating (`From` / `To`)** to add your main-board selection immediately—no second 2D board popup! You can also use **Pick...** in Current Heating for a compact net/pad search list.
 - **Heatsink Side (`Bottom (B.Cu)` / `Top (F.Cu)`)**: Choose which face of the PCB the heatsink / thermal pad attaches to (`Bottom (B.Cu)` or `Top (F.Cu)`) in the main window or inside **Define Heatsink Region(s)...**. The active side is shown on the 2D board legend and applied to previews and simulation runs.
-- **Interactive Heatsink Drawing**:
+- **Interactive Heatsink Drawing & Persistence**:
   - **Heatsink Rect**: Switch to **Heatsink Rect** on the toolbar and drag rectangles directly over the PCB to add `User.Eco1` rectangular thermal-pad heatsink regions.
   - **Heatsink Poly (connected points)**: Switch to **Heatsink Poly** on the toolbar and click connected vertices on the PCB to draw an arbitrary polygon heatsink (click the highlighted start vertex, double-click, or press `Enter` to close; press `Backspace`/`Delete` or right-click to undo the last vertex; press `Esc` to cancel; right-drag still pans). Synchronized with **Define Heatsink Region(s)...** (which also accepts `x1,y1; x2,y2; x3,y3; ...` polygon coordinates).
+  - **Automatic Sidecar & Export/Import**: Drawn TIM heatsink regions and `Heatsink Side` are automatically saved to `<board_stem>.fabthermsim.json` beside the board file and restored next time you open the board. Use **Save...** / **Load...** inside **Define Heatsink Region(s)...** to manage TIM presets, and pass `--heatsink-file PATH` in the CLI. Simulation runs also archive `heatsink_geometry.json` in the output directory.
 
 ## Native Acceleration & Verification
 
