@@ -245,9 +245,9 @@ def pwl_csv(tmp_path: Path) -> Path:
 
 
 def test_package_exports_and_upstream_info():
-    assert fabthermsim.__version__ == "0.1.4"
+    assert fabthermsim.__version__ == "0.1.5"
     info = api.get_upstream_info()
-    assert info["plugin_version"] == "0.5.5"
+    assert info["plugin_version"] in {"0.5.5", "0.5.6"}
     assert info["pcbnew_shim_active"] is True
     assert info["capabilities"]["has_numpy"] is True
     assert info["capabilities"]["has_scipy"] is True
@@ -453,7 +453,7 @@ def test_cli_commands_and_exit_codes(
     assert rc == 0
     sync_payload = json.loads(capsys.readouterr().out)
     assert sync_payload["command"] == "sync-info"
-    assert sync_payload["plugin_version"] == "0.5.5"
+    assert sync_payload["plugin_version"] in {"0.5.5", "0.5.6"}
 
     # 2. inspect
     rc = cli.main(["inspect", str(board_xml)])

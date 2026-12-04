@@ -199,6 +199,7 @@ class StandaloneThermalController:
         has_native_mg = bool(caps.get("has_native_mg", False))
         has_native_compact = bool(caps.get("has_native_compact", False))
         has_native_pcg = bool(caps.get("has_native_pcg", False))
+        has_native_zline = bool(caps.get("has_native_zline", False))
         raw_ver = caps.get("native_core_version")
         native_core_version: Optional[int]
         try:
@@ -209,7 +210,9 @@ class StandaloneThermalController:
         if has_native_core:
             ver = native_core_version
             if ver is None:
-                if has_native_pcg:
+                if has_native_zline:
+                    ver = 5
+                elif has_native_pcg:
                     ver = 4
                 elif has_native_compact:
                     ver = 3
@@ -226,6 +229,7 @@ class StandaloneThermalController:
             "has_native_mg": has_native_mg,
             "has_native_compact": has_native_compact,
             "has_native_pcg": has_native_pcg,
+            "has_native_zline": has_native_zline,
             "label": label,
         }
 

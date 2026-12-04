@@ -1176,53 +1176,55 @@ def test_main_frame_heatsink_poly_draw_syncs_controller_and_settings(
     frame._on_close(None)
 
 
-def test_gui_engine_status_native_v4_and_fallback(
+def test_gui_engine_status_native_v5_and_fallback(
     fake_wx: _FakeWx, gui_board_xml: Path, monkeypatch: pytest.MonkeyPatch
 ):
     ctrl = gui.StandaloneThermalController(wx_module=fake_wx)
     FrameCls = gui.create_main_frame_class(fake_wx)
 
-    # 1. Native C++/OpenMP v4 active
+    # 1. Native C++/OpenMP v5 active
     monkeypatch.setattr(
         gui.upstream_bridge,
         "get_upstream_info",
         lambda: {
-            "plugin_version": "0.5.5",
-            "git_commit": "9ceaf51",
+            "plugin_version": "0.5.6",
+            "git_commit": "972d5fa",
             "pcbnew_shim_active": True,
             "capabilities": {
                 "has_native_core": True,
-                "native_core_version": 4,
+                "native_core_version": 5,
                 "has_native_mg": True,
                 "has_native_compact": True,
                 "has_native_pcg": True,
+                "has_native_zline": True,
             },
         },
     )
     native_status = ctrl.get_engine_status()
     assert native_status == {
         "has_native_core": True,
-        "native_core_version": 4,
+        "native_core_version": 5,
         "has_native_mg": True,
         "has_native_compact": True,
         "has_native_pcg": True,
-        "label": "Engine: Native C++/OpenMP v4 (multi-core)",
+        "has_native_zline": True,
+        "label": "Engine: Native C++/OpenMP v5 (multi-core)",
     }
 
     frame_native = FrameCls(ctrl)
     assert (
         frame_native.lbl_engine_status.GetLabel()
-        == "Engine: Native C++/OpenMP v4 (multi-core)"
+        == "Engine: Native C++/OpenMP v5 (multi-core)"
     )
-    assert "Native C++/OpenMP v4" in frame_native.status_text
+    assert "Native C++/OpenMP v5" in frame_native.status_text
 
     ctrl.load_file(gui_board_xml)
     frame_native.refresh_summary()
     assert (
         frame_native.lbl_engine_status.GetLabel()
-        == "Engine: Native C++/OpenMP v4 (multi-core)"
+        == "Engine: Native C++/OpenMP v5 (multi-core)"
     )
-    assert "Native C++/OpenMP v4" in frame_native.status_text
+    assert "Native C++/OpenMP v5" in frame_native.status_text
     frame_native._on_close(None)
 
     # 2. Fallback when native core is unavailable
@@ -1230,8 +1232,8 @@ def test_gui_engine_status_native_v4_and_fallback(
         gui.upstream_bridge,
         "get_upstream_info",
         lambda: {
-            "plugin_version": "0.5.5",
-            "git_commit": "9ceaf51",
+            "plugin_version": "0.5.6",
+            "git_commit": "972d5fa",
             "pcbnew_shim_active": True,
             "capabilities": {
                 "has_native_core": False,
@@ -1239,6 +1241,7 @@ def test_gui_engine_status_native_v4_and_fallback(
                 "has_native_mg": False,
                 "has_native_compact": False,
                 "has_native_pcg": False,
+                "has_native_zline": False,
             },
         },
     )

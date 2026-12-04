@@ -161,9 +161,9 @@ FabThermSim parses IPC-2581 (`.xml`, `.cvg`, `.zip`) board files directly and ru
 
 - **Pure IPC-2581 Input**: Loads `.xml`, `.cvg`, and `.zip` IPC-2581 boards with automatic stackup extraction and optional thickness overrides.
 - **Thermal & Electro-Thermal Solvers**:
-  - 2.5D multi-layer finite-difference thermal solver (steady-state and transient BDF2 with PWL power profiles, `0.01 mm` minimum cell size, custom grids up to **400M** nodes; v0.5.5 engine cuts 93.7M-node Peak RAM from 7.16 to 4.98 GiB)
+  - 2.5D multi-layer finite-difference thermal solver (steady-state and transient BDF2 with PWL power profiles, `0.01 mm` minimum cell size, custom grids up to **400M** nodes; v0.5.6 engine cuts 93.7M-node Peak RAM by an additional 240 MiB to ~4.75 GiB)
   - DC current-flow Joule heating solver (pad-to-pad flows, equipotential sharing, MG-PCG with >6 multigrid levels, 64-bit node keys, coarsest-level LU cap & SuperLU OOM guard for 80M+ node boards, 2-pass electro-thermal coupling, via barrel diagnostics)
-  - Universal prebuilt Native C++/OpenMP v4 acceleration for Windows (`thermalsim_core.dll`), Linux (`libthermalsim_core.so`), and macOS Universal2 (`libthermalsim_core.dylib`), with Compact-v4 Low-RAM operator support active in both CLI and GUI modes and automatic NumPy/SciPy fallback
+  - Universal prebuilt Native C++/OpenMP v5 acceleration for Windows (`thermalsim_core.dll`), Linux (`libthermalsim_core.so`), and macOS Universal2 (`libthermalsim_core.dylib`), with Compact Low-RAM operators, symmetric Red-Black Z-line Thomas smoother, 64-thread OpenMP cap, x86-64 AVX2/FMA flags, and automatic NumPy/SciPy fallback
   - Top (`F.Cu`) or Bottom (`B.Cu`) heatsink side selection, rectangle & polygon thermal-pad boundaries with automatic `<board>.fabthermsim.json` sidecar persistence, `Save...`/`Load...` presets, `--heatsink-file`, per-run `heatsink_geometry.json` snapshots, interactive HTML reports, PNG thermal/current-density plots, parameter sweeps, and run comparisons
 - **Desktop GUI & CLI**: Includes both a standalone wxPython desktop application and a JSON-output command-line interface.
 
@@ -254,16 +254,16 @@ In the desktop GUI, the main window displays the board/stackup summary on the le
 
 ## Native Acceleration & Verification
 
-This release bundles prebuilt **Native C++/OpenMP v4** shared libraries for all desktop platforms inside `engine/KiCad_Thermal_Sim/native/bin/`:
+This release bundles prebuilt **Native C++/OpenMP v5** shared libraries for all desktop platforms inside `engine/KiCad_Thermal_Sim/native/bin/`:
 
-- **Windows (x64)**: `thermalsim_core.dll` (multi-core OpenMP via MSVC `vcomp140.dll`)
-- **Linux (x86_64)**: `libthermalsim_core.so` (multi-core OpenMP via `libgomp.so.1`)
+- **Windows (x64)**: `thermalsim_core.dll` (multi-core OpenMP via MSVC `vcomp140.dll`, AVX2)
+- **Linux (x86_64)**: `libthermalsim_core.so` (multi-core OpenMP via `libgomp.so.1`, AVX2/FMA)
 - **macOS (Universal2: Apple Silicon + Intel)**: `libthermalsim_core.dylib` (zero external Homebrew dependencies)
 
 How to verify native acceleration is active on your machine:
 
-- **CLI**: Run `python FabThermSim.py sync-info --pretty` (or `python3 FabThermSim.py sync-info --pretty`) and confirm `"has_native_core": true`, `"native_core_version": 4`, and `"has_native_pcg": true`.
-- **Desktop GUI**: Check the **Engine** indicator in the left **Board & Stackup Summary** panel and status bar, which shows `Engine: Native C++/OpenMP v4 (multi-core)` when active (or `Engine: NumPy/SciPy fallback (single-core — native core unavailable)` if unavailable).
+- **CLI**: Run `python FabThermSim.py sync-info --pretty` (or `python3 FabThermSim.py sync-info --pretty`) and confirm `"has_native_core": true`, `"native_core_version": 5`, `"has_native_pcg": true`, and `"has_native_zline": true`.
+- **Desktop GUI**: Check the **Engine** indicator in the left **Board & Stackup Summary** panel and status bar, which shows `Engine: Native C++/OpenMP v5 (multi-core)` when active (or `Engine: NumPy/SciPy fallback (single-core — native core unavailable)` if unavailable).
 - **Windows note**: `thermalsim_core.dll` uses the standard Microsoft Visual C++ Redistributable (`vcruntime140.dll` / `vcomp140.dll`). If your Windows installation reports fallback mode, install the official Microsoft Visual C++ Redistributable (x64).
 
 ## License

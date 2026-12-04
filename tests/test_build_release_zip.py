@@ -32,7 +32,7 @@ def test_read_project_and_upstream_versions() -> None:
 
     mod = _load_packager_module()
     version = mod.read_project_version(REPO_ROOT / "pyproject.toml")
-    assert version == "0.1.4"
+    assert version == "0.1.5"
     assert fabthermsim.__version__ == version
     upstream_ver = mod.read_upstream_version(REPO_ROOT / "upstream" / "KiCad_Thermal_Sim")
     assert upstream_ver != "unknown"
@@ -156,7 +156,7 @@ def test_build_release_zip_minimal_runtime_layout_and_checksum(tmp_path: Path) -
         assert "FabThermSim.py" in readme_text
         assert "python3 FabThermSim.py inspect" in readme_text
         assert "sync-info" in readme_text
-        assert "Native C++/OpenMP v4" in readme_text
+        assert "Native C++/OpenMP v5" in readme_text
         assert "thermalsim_core.dll" in readme_text
         assert "libthermalsim_core.so" in readme_text
         assert "libthermalsim_core.dylib" in readme_text
