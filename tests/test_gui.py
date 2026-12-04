@@ -1187,8 +1187,8 @@ def test_gui_engine_status_native_v4_and_fallback(
         gui.upstream_bridge,
         "get_upstream_info",
         lambda: {
-            "plugin_version": "0.5.4",
-            "git_commit": "b799730",
+            "plugin_version": "0.5.5",
+            "git_commit": "9ceaf51",
             "pcbnew_shim_active": True,
             "capabilities": {
                 "has_native_core": True,
@@ -1230,8 +1230,8 @@ def test_gui_engine_status_native_v4_and_fallback(
         gui.upstream_bridge,
         "get_upstream_info",
         lambda: {
-            "plugin_version": "0.5.4",
-            "git_commit": "b799730",
+            "plugin_version": "0.5.5",
+            "git_commit": "9ceaf51",
             "pcbnew_shim_active": True,
             "capabilities": {
                 "has_native_core": False,
@@ -1483,4 +1483,58 @@ def test_gui_heatsink_sidecar_autoload_autosave_save_load_and_run_copy(
     archived = api.load_heatsink_geometry(run_hs_json)
     assert archived["heatsink_side"] == "top"
     assert len(archived["heatsink_regions"]) == 3
+    dlg.close_callback()
+
+
+def test_gui_accepts_0_01_mm_resolution_and_clears_caches_before_large_run(
+    fake_wx: _FakeWx, gui_board_xml: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify GUI SettingsDialog accepts 0.01 mm and clears stale caches before >=5M-node runs."""
+    ctrl = gui.StandaloneThermalController(wx_module=fake_wx)
+    ctrl.load_file(gui_board_xml)
+
+    dlg = ctrl.open_settings_dialog()
+    u1_37 = dict(next(p for p in ctrl.board_pads if "U1-37" in p["name"]))
+    u1_37["power"] = "2.0"
+    dlg.power_pads = [u1_37]
+    dlg._power_pads_edited = True
+    out_dir = tmp_path / "gui_fine_res"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dlg.output_dir_input.SetValue(str(out_dir))
+    dlg.res_input.SetValue(0.01)
+
+    vals = dlg.get_values()
+    assert vals is not None
+    assert vals["res"] == pytest.approx(0.01)
+    vals["grid_detail_level"] = "custom"
+    vals["grid_node_budget"] = 60_000_000
+
+    preflight_res = dlg.preflight_callback(vals)
+    assert preflight_res.ready is True, preflight_res.errors
+    assert preflight_res.grid.requested_res_mm == pytest.approx(0.01)
+    assert preflight_res.grid.actual_res_mm == pytest.approx(0.01)
+    assert preflight_res.grid.nodes >= 5_000_000
+
+    # Populate stale caches simulating an earlier preview / smaller run
+    ctrl.plugin.geometry_cache.key = "stale_geom"
+    ctrl.plugin.geometry_cache.value = object()
+    ctrl.plugin.operator_cache.put("stale_op", (1, 2, 3, 4))
+    ctrl.plugin.electrical_cache.put("stale_elec", object())
+    ctrl.plugin.factorization_cache.put("stale_fac", object())
+
+    observed = {}
+
+    def _spy_run_simulation(*args, **kwargs):
+        observed["geom_val"] = ctrl.plugin.geometry_cache.value
+        observed["op_val"] = ctrl.plugin.operator_cache.value
+        observed["elec_val"] = ctrl.plugin.electrical_cache.value
+        observed["fac_val"] = ctrl.plugin.factorization_cache.value
+
+    monkeypatch.setattr(ctrl.plugin, "_run_simulation", _spy_run_simulation)
+    dlg.run_callback(vals)
+
+    assert observed["geom_val"] is None
+    assert observed["op_val"] is None
+    assert observed["elec_val"] is None
+    assert observed["fac_val"] is None
     dlg.close_callback()

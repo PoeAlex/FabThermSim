@@ -161,7 +161,7 @@ FabThermSim parses IPC-2581 (`.xml`, `.cvg`, `.zip`) board files directly and ru
 
 - **Pure IPC-2581 Input**: Loads `.xml`, `.cvg`, and `.zip` IPC-2581 boards with automatic stackup extraction and optional thickness overrides.
 - **Thermal & Electro-Thermal Solvers**:
-  - 2.5D multi-layer finite-difference thermal solver (steady-state and transient BDF2 with PWL power profiles, custom grids up to **400M** nodes)
+  - 2.5D multi-layer finite-difference thermal solver (steady-state and transient BDF2 with PWL power profiles, `0.01 mm` minimum cell size, custom grids up to **400M** nodes; v0.5.5 engine cuts 93.7M-node Peak RAM from 7.16 to 4.98 GiB)
   - DC current-flow Joule heating solver (pad-to-pad flows, equipotential sharing, MG-PCG with >6 multigrid levels, 64-bit node keys, coarsest-level LU cap & SuperLU OOM guard for 80M+ node boards, 2-pass electro-thermal coupling, via barrel diagnostics)
   - Universal prebuilt Native C++/OpenMP v4 acceleration for Windows (`thermalsim_core.dll`), Linux (`libthermalsim_core.so`), and macOS Universal2 (`libthermalsim_core.dylib`), with Compact-v4 Low-RAM operator support active in both CLI and GUI modes and automatic NumPy/SciPy fallback
   - Top (`F.Cu`) or Bottom (`B.Cu`) heatsink side selection, rectangle & polygon thermal-pad boundaries with automatic `<board>.fabthermsim.json` sidecar persistence, `Save...`/`Load...` presets, `--heatsink-file`, per-run `heatsink_geometry.json` snapshots, interactive HTML reports, PNG thermal/current-density plots, parameter sweeps, and run comparisons

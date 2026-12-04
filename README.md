@@ -1,12 +1,12 @@
 # FabThermSim
 
-**Standalone IPC-2581 PCB Thermal & DC-Current Simulator** powered by [`KiCad_Thermal_Sim`](https://github.com/PoeAlex/KiCad_Thermal_Sim) (`v0.5.4+`) as an unmodified upstream git submodule.
+**Standalone IPC-2581 PCB Thermal & DC-Current Simulator** powered by [`KiCad_Thermal_Sim`](https://github.com/PoeAlex/KiCad_Thermal_Sim) (`v0.5.5+`) as an unmodified upstream git submodule.
 
 ## Highlights
 
 - **Pure IPC-2581 Input (`.xml`, `.cvg`, `.zip`)**: Parses IPC-2581 Rev A/B/C files directly using Python's standard library XML streaming parser—no KiCad installation or `pcbnew` runtime required.
 - **Full Thermal & Electro-Thermal Engine**:
-  - 2.5D multi-layer finite-difference thermal solver (steady-state & BDF2 transient with PWL power profiles and early steady-state stop, custom grids up to **400M** nodes)
+  - 2.5D multi-layer finite-difference thermal solver (steady-state & BDF2 transient with PWL power profiles and early steady-state stop, `0.01 mm` minimum cell size, custom grids up to **400M** nodes; `v0.5.5` cuts 93.7M-node Peak RAM from 7.16 to 4.98 GiB, ~55–85 MB/M thermal or ~85–130 MB/M with Current Heating)
   - DC current-flow Joule heating solver (pad-to-pad flows, equipotential sharing, MG-PCG with >6 multigrid levels, 64-bit node keys, coarsest-level LU cap & SuperLU OOM guard for 80M+ node boards, 2-pass electro-thermal coupling, via barrel current density & peak-gap diagnostics)
   - Universal Native C++/OpenMP v4 acceleration for Windows (`thermalsim_core.dll`), Linux (`libthermalsim_core.so`), and macOS Universal2 (`libthermalsim_core.dylib`), with Compact-v4 Low-RAM operator support active in both CLI and standalone GUI modes and automatic NumPy/SciPy fallback
   - Automatic stackup extraction from IPC-2581 (with optional manual override)

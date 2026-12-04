@@ -245,9 +245,9 @@ def pwl_csv(tmp_path: Path) -> Path:
 
 
 def test_package_exports_and_upstream_info():
-    assert fabthermsim.__version__ == "0.1.3"
+    assert fabthermsim.__version__ == "0.1.4"
     info = api.get_upstream_info()
-    assert info["plugin_version"] == "0.5.4"
+    assert info["plugin_version"] == "0.5.5"
     assert info["pcbnew_shim_active"] is True
     assert info["capabilities"]["has_numpy"] is True
     assert info["capabilities"]["has_scipy"] is True
@@ -300,6 +300,22 @@ def test_api_validate_job_valid_and_invalid(board_xml: Path):
     )
     assert bad["valid"] is False
     assert len(bad["errors"]) >= 1
+
+    fine = api.validate_job(
+        board_xml,
+        {
+            "power_pads": [{"name": "U1.37", "power": "2.0"}],
+            "res": 0.01,
+            "steady_state": True,
+            "grid_detail_level": "custom",
+            "grid_node_budget": 50_000_000,
+        },
+    )
+    assert fine["valid"] is True
+    assert fine["errors"] == []
+    assert fine["normalized_config"]["res"] == pytest.approx(0.01)
+    assert fine["grid"]["requested_res_mm"] == pytest.approx(0.01)
+    assert fine["grid"]["actual_res_mm"] == pytest.approx(0.01)
 
     with pytest.raises(ValueError):
         api.normalize_heatsink_regions([{"x_mm": 0, "y_mm": 0, "width_mm": -1, "height_mm": 5}])
@@ -437,7 +453,7 @@ def test_cli_commands_and_exit_codes(
     assert rc == 0
     sync_payload = json.loads(capsys.readouterr().out)
     assert sync_payload["command"] == "sync-info"
-    assert sync_payload["plugin_version"] == "0.5.4"
+    assert sync_payload["plugin_version"] == "0.5.5"
 
     # 2. inspect
     rc = cli.main(["inspect", str(board_xml)])
@@ -451,6 +467,27 @@ def test_cli_commands_and_exit_codes(
     assert rc == 2
     val_err = json.loads(capsys.readouterr().out)
     assert val_err["valid"] is False
+
+    # 3b. validate with 0.01 mm resolution -> exit 0
+    rc_fine = cli.main(
+        [
+            "validate",
+            str(board_xml),
+            "--pad",
+            "U1.37=2.0W",
+            "--res",
+            "0.01",
+            "--detail",
+            "custom",
+            "--node-budget",
+            "50000000",
+        ]
+    )
+    assert rc_fine == 0
+    val_fine = json.loads(capsys.readouterr().out)
+    assert val_fine["valid"] is True
+    assert val_fine["normalized_config"]["res"] == pytest.approx(0.01)
+    assert val_fine["grid"]["requested_res_mm"] == pytest.approx(0.01)
 
     # 4. bad --heatsink-rect syntax -> exit 2
     rc = cli.main(["run", str(board_xml), "--pad", "U1.37=2W", "--heatsink-rect", "1,2,0,5"])

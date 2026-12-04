@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import gc
 import inspect
 import os
 from pathlib import Path
@@ -236,8 +237,53 @@ class StandaloneThermalController:
                 cache.clear()
         gcache = getattr(self.plugin, "geometry_cache", None)
         if gcache is not None:
-            gcache.key = None
-            gcache.value = None
+            if hasattr(gcache, "clear"):
+                gcache.clear()
+            else:
+                gcache.key = None
+                gcache.value = None
+        gc.collect()
+
+    def _estimate_run_nodes(
+        self,
+        eff_settings: Dict[str, Any],
+        focus_pads: Sequence[Any] = (),
+    ) -> int:
+        """Return estimated solver node count for ``eff_settings`` (0 if unavailable)."""
+        if self.bbox is None or not self.copper_ids:
+            return 0
+        try:
+            req_res = float(eff_settings.get("res") or self.suggested_res or 0.5)
+            est = self._sim_core_mod.estimate_solver_grid(
+                self.bbox,
+                req_res,
+                eff_settings,
+                len(self.copper_ids),
+                focus_pads=list(focus_pads),
+            )
+            return int(getattr(est, "nodes", 0) or 0)
+        except Exception:
+            return 0
+
+    def _is_large_simulation(
+        self,
+        eff_settings: Dict[str, Any],
+        focus_pads: Sequence[Any] = (),
+        *,
+        threshold_nodes: int = 5_000_000,
+    ) -> Tuple[bool, int]:
+        """Return ``(is_large, est_nodes)`` for cache/RAM management before solving."""
+        est_nodes = self._estimate_run_nodes(eff_settings, focus_pads)
+        if est_nodes >= threshold_nodes:
+            return True, est_nodes
+        detail = str(eff_settings.get("grid_detail_level") or "").strip().lower()
+        try:
+            budget = int(eff_settings.get("grid_node_budget") or 0)
+        except (TypeError, ValueError):
+            budget = 0
+        if detail == "custom" and budget >= threshold_nodes and est_nodes == 0:
+            return True, est_nodes
+        return False, est_nodes
 
     def _refresh_board_metadata(self) -> None:
         """Extract stackup, pads, bounding box, and summary metadata from ``self.board``."""
@@ -403,6 +449,11 @@ class StandaloneThermalController:
         if not path_obj.exists():
             raise FileNotFoundError(f"Board file not found: {path_obj}")
 
+        self.document = None
+        self.board = None
+        self.view_model = None
+        self.plugin.board = None
+        self.plugin.bbox = None
         self._clear_plugin_caches()
         self.board_path = str(path_obj)
         sidecar_data: Optional[Dict[str, Any]] = None
@@ -592,6 +643,13 @@ class StandaloneThermalController:
             eff_settings["heatsink_side"] = self.heatsink_side
             if self.board is not None:
                 setattr(self.board, "heatsink_side", self.heatsink_side)
+            is_large_preview, _ = self._is_large_simulation(eff_settings)
+            if is_large_preview:
+                for attr in ("operator_cache", "factorization_cache", "electrical_cache"):
+                    cache = getattr(self.plugin, attr, None)
+                    if cache is not None and hasattr(cache, "clear"):
+                        cache.clear()
+                gc.collect()
             return self.plugin.generate_preview(eff_settings, layers)
 
         def save_settings_callback(settings: Dict[str, Any]) -> None:
@@ -613,6 +671,15 @@ class StandaloneThermalController:
                 board, eff_settings, pad_lookup=pad_lookup
             )
             focus_pads = self.plugin._unique_pads(power_pads + current_pads)
+            del pad_lookup, power_pads, current_pads
+
+            is_large_run, est_nodes = self._is_large_simulation(
+                eff_settings, focus_pads, threshold_nodes=5_000_000
+            )
+            if is_large_run:
+                # Release stale preview/prior-run caches before allocating large solver arrays.
+                self._clear_plugin_caches()
+
             try:
                 self.plugin._run_simulation(
                     board,
@@ -638,6 +705,9 @@ class StandaloneThermalController:
                         pass
                 self.wx.MessageBox(error_text, "FabThermSim Error")
                 return
+            finally:
+                if est_nodes >= 20_000_000:
+                    self._clear_plugin_caches()
 
             if self.heatsink_regions or self.heatsink_side != "bottom":
                 last_artifacts = getattr(self.plugin, "last_artifacts", None)
