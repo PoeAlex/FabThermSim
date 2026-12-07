@@ -1173,3 +1173,149 @@ def test_top_heatsink_exact_z_mirror_symmetry(
         )
 
 
+def test_duplicate_ipc2581_vias_do_not_halve_electrical_via_current():
+    """Duplicate via records in IPC-2581 must not double-count via_g_map or halve reported via current."""
+    import numpy as np
+    from fabthermsim.ipc2581 import parse_ipc2581_bytes
+    from fabthermsim.upstream_bridge import get_upstream_module
+
+    es = get_upstream_module("electrical_solver")
+
+    # Two source pads on F.Cu (no top zone), 6 vias (2 on pad1, 4 on pad2) to In1.Cu plane,
+    # and a sink pad on In1.Cu. Each via is emitted in BOTH PadstackInstance AND DRILL Hole.
+    via_coords = [
+        (4.6, 3.55), (5.4, 3.55),
+        (4.6, 4.45), (5.4, 4.45),
+        (4.6, 5.55), (5.4, 5.55),
+    ]
+    padstack_instances = "\n".join(
+        f'<PadstackInstance padstackDefRef="PS_VIA" net="NET1" padUsage="VIA"><Location x="{vx}" y="{vy}"/></PadstackInstance>'
+        for vx, vy in via_coords
+    )
+    drill_holes = "\n".join(
+        f'<Hole name="V{i}" diameter="0.3" platingStatus="VIA" x="{vx}" y="{vy}"/>'
+        for i, (vx, vy) in enumerate(via_coords)
+    )
+
+    xml_text = f"""<?xml version="1.0" encoding="UTF-8"?>
+    <IPC-2581 revision="C">
+      <Content roleRef="Owner">
+        <StepRef name="PCB"/>
+        <DictionaryStandard units="MILLIMETER">
+          <EntryStandard id="VIA_CIR"><Circle diameter="0.6"/></EntryStandard>
+          <EntryStandard id="SRC_RECT"><RectCenter width="2.0" height="0.9"/></EntryStandard>
+          <EntryStandard id="SINK_RECT"><RectCenter width="1.0" height="4.0"/></EntryStandard>
+        </DictionaryStandard>
+      </Content>
+      <Ecad name="E">
+        <CadHeader units="MILLIMETER"/>
+        <CadData>
+          <Layer name="F.Cu" layerFunction="CONDUCTOR" side="TOP"/>
+          <Layer name="In1.Cu" layerFunction="CONDUCTOR" side="INTERNAL"/>
+          <Layer name="DRILL" layerFunction="DRILL" side="ALL"/>
+          <Stackup name="S">
+            <StackupGroup name="G">
+              <StackupLayer layerOrDielectricRef="F.Cu" thickness="0.035"/>
+              <StackupLayer layerOrDielectricRef="D1" thickness="0.2"/>
+              <StackupLayer layerOrDielectricRef="In1.Cu" thickness="0.035"/>
+            </StackupGroup>
+          </Stackup>
+          <Step name="PCB" type="BOARD">
+            <Package name="PKG_SRC">
+              <Pin number="1"><Location x="0" y="0"/></Pin>
+              <Pin number="2"><Location x="0" y="2.0"/></Pin>
+            </Package>
+            <Package name="PKG_SINK">
+              <Pin number="1"><Location x="0" y="0"/></Pin>
+            </Package>
+            <Component refDes="U1" packageRef="PKG_SRC" layerRef="F.Cu"><Location x="5.0" y="3.0"/></Component>
+            <Component refDes="J1" packageRef="PKG_SINK" layerRef="In1.Cu"><Location x="9.0" y="4.0"/></Component>
+            <LogicalNet name="NET1">
+              <PinRef componentRef="U1" pin="1"/>
+              <PinRef componentRef="U1" pin="2"/>
+              <PinRef componentRef="J1" pin="1"/>
+            </LogicalNet>
+            <PadstackDef name="PS_SRC">
+              <PadstackPadDef layerRef="F.Cu" padUse="TOEPRINT"><StandardPrimitiveRef id="SRC_RECT"/></PadstackPadDef>
+            </PadstackDef>
+            <PadstackDef name="PS_SINK">
+              <PadstackPadDef layerRef="In1.Cu" padUse="TOEPRINT"><StandardPrimitiveRef id="SINK_RECT"/></PadstackPadDef>
+            </PadstackDef>
+            <PadstackDef name="PS_VIA">
+              <PadstackHoleDef diameter="0.3" platingStatus="VIA"/>
+              <PadstackPadDef layerRef="F.Cu" padUse="VIA"><StandardPrimitiveRef id="VIA_CIR"/></PadstackPadDef>
+              <PadstackPadDef layerRef="In1.Cu" padUse="VIA"><StandardPrimitiveRef id="VIA_CIR"/></PadstackPadDef>
+            </PadstackDef>
+            <PadstackInstance padstackDefRef="PS_SRC" net="NET1" padUsage="TOEPRINT">
+              <Location x="5.0" y="3.0"/><PinRef componentRef="U1" pin="1"/>
+            </PadstackInstance>
+            <PadstackInstance padstackDefRef="PS_SRC" net="NET1" padUsage="TOEPRINT">
+              <Location x="5.0" y="5.0"/><PinRef componentRef="U1" pin="2"/>
+            </PadstackInstance>
+            <PadstackInstance padstackDefRef="PS_SINK" net="NET1" padUsage="TOEPRINT">
+              <Location x="9.0" y="4.0"/><PinRef componentRef="J1" pin="1"/>
+            </PadstackInstance>
+            {padstack_instances}
+            <LayerFeature layerRef="DRILL">
+              <Set>{drill_holes}</Set>
+            </LayerFeature>
+            <LayerFeature layerRef="In1.Cu">
+              <Set net="NET1">
+                <Features>
+                  <Contour>
+                    <Polygon>
+                      <PolyBegin x="2.0" y="1.0"/>
+                      <PolyStepSegment x="10.0" y="1.0"/>
+                      <PolyStepSegment x="10.0" y="8.0"/>
+                      <PolyStepSegment x="2.0" y="8.0"/>
+                      <PolyStepSegment x="2.0" y="1.0"/>
+                    </Polygon>
+                  </Contour>
+                </Features>
+              </Set>
+            </LayerFeature>
+          </Step>
+        </CadData>
+      </Ecad>
+    </IPC-2581>
+    """
+    doc = parse_ipc2581_bytes(xml_text.encode("utf-8"))
+    assert len(doc.vias) == 6
+
+    board = adapt_document_to_board(doc)
+    pads = {f"{fp.GetReference()}.{p.GetNumber()}": p for fp in board.Footprints() for p in fp.Pads()}
+    src_p1 = pads["U1.1"]
+    src_p2 = pads["U1.2"]
+    sink_p = pads["J1.1"]
+
+    cfg = es.ElectricalConfig(
+        copper_ids=[0, 31],
+        rows=200,
+        cols=240,
+        x_min=0.0,
+        y_min=-10.0,
+        res=0.05,
+        t_cu=np.array([35e-6, 35e-6]),
+        gap_m=[0.2e-3],
+        equipotential_pads=True,
+    )
+    buses = [
+        es.EquipotentialBus(
+            name="SRC",
+            net_name="NET1",
+            net_code=1,
+            pads=[(src_p1, "U1.1"), (src_p2, "U1.2")],
+            total_current_a=18.0,
+        )
+    ]
+    terms = [
+        es.CurrentTerminal(sink_p, "J1.1", "NET1", 1, -18.0),
+    ]
+    res = es.solve_electrical_heating(board, terms, cfg, equipotential_buses=buses)
+    assert res.valid, res.errors
+    summary = res.net_summaries[0]
+    assert len(summary.top_vias) == 6
+    assert sum(v.current_a for v in summary.top_vias) == pytest.approx(18.0, rel=1e-3)
+
+
+

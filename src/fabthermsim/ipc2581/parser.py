@@ -2402,7 +2402,8 @@ def _parse_ipc2581_stream(stream: BinaryIO, source_path: str = "") -> IPC2581Doc
                 cu_set = set(cu_layers)
                 ordered = tuple(c for c in copper_names if c in cu_set)
                 if ordered:
-                    return ordered, ordered[0], ordered[-1]
+                    span = resolve_layer_span(ordered[0], ordered[-1], copper_names)
+                    return span, ordered[0], ordered[-1]
         return tuple(copper_names), (copper_names[0] if copper_names else None), (copper_names[-1] if copper_names else None)
 
     # Separate conductor pads into via annular pads vs component/standalone pads
@@ -2861,8 +2862,16 @@ def _parse_ipc2581_stream(stream: BinaryIO, source_path: str = "") -> IPC2581Doc
             )
         )
 
+    def _span_endpoints(
+        layers: Tuple[str, ...], s_from: Optional[str], s_to: Optional[str]
+    ) -> Tuple[Optional[str], Optional[str]]:
+        if layers:
+            return (layers[0], layers[-1])
+        return (s_from, s_to)
+
     # Build consolidated vias
     vias_out: List[IPC2581ViaOrHole] = []
+    via_out_index: Dict[Tuple[int, int], List[int]] = {}
     matched_via_pad_keys: Set[Tuple[int, int]] = set()
 
     for vh in via_hole_items:
@@ -2896,25 +2905,74 @@ def _parse_ipc2581_stream(stream: BinaryIO, source_path: str = "") -> IPC2581Doc
         if outer_d <= 0.0:
             outer_d = vh.drill_x_mm
 
-        vias_out.append(
-            IPC2581ViaOrHole(
-                name=vh.name,
-                x_mm=vh.x_mm,
-                y_mm=vh.y_mm,
-                drill_x_mm=vh.drill_x_mm,
-                drill_y_mm=vh.drill_y_mm,
-                outer_diameter_mm=outer_d,
-                plating_status="VIA",
-                layer_refs=span_layers,
-                span_from=s_from,
-                span_to=s_to,
-                net_name=net_name,
-                rotation_deg=vh.rotation_deg,
-                is_slot=vh.is_slot,
-                padstack_def_ref=vh.padstack_def_ref,
-                per_layer_diameters_mm=per_layer_diams,
+        span_key = _span_endpoints(span_layers, s_from, s_to)
+        dup_idx: Optional[int] = None
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for e_idx in via_out_index.get((key[0] + dx, key[1] + dy), ()):
+                    existing = vias_out[e_idx]
+                    if (
+                        math.hypot(existing.x_mm - vh.x_mm, existing.y_mm - vh.y_mm) <= 0.005
+                        and _span_endpoints(existing.layer_refs, existing.span_from, existing.span_to) == span_key
+                        and existing.is_slot == vh.is_slot
+                    ):
+                        dup_idx = e_idx
+                        break
+                if dup_idx is not None:
+                    break
+            if dup_idx is not None:
+                break
+
+        if dup_idx is not None:
+            existing = vias_out[dup_idx]
+            merged_diams = dict(existing.per_layer_diameters_mm)
+            for lref, d in per_layer_diams.items():
+                if d > 0.0:
+                    merged_diams[lref] = max(merged_diams.get(lref, 0.0), d)
+            merged_drill_x = max(existing.drill_x_mm, vh.drill_x_mm)
+            merged_drill_y = max(existing.drill_y_mm, vh.drill_y_mm)
+            merged_outer_d = max(
+                [existing.outer_diameter_mm, outer_d, *merged_diams.values(), merged_drill_x]
             )
-        )
+            merged_layers = existing.layer_refs if len(existing.layer_refs) >= len(span_layers) else span_layers
+            vias_out[dup_idx] = IPC2581ViaOrHole(
+                name=existing.name or vh.name,
+                x_mm=existing.x_mm,
+                y_mm=existing.y_mm,
+                drill_x_mm=merged_drill_x,
+                drill_y_mm=merged_drill_y,
+                outer_diameter_mm=merged_outer_d,
+                plating_status="VIA",
+                layer_refs=merged_layers,
+                span_from=existing.span_from or s_from,
+                span_to=existing.span_to or s_to,
+                net_name=existing.net_name or net_name,
+                rotation_deg=existing.rotation_deg or vh.rotation_deg,
+                is_slot=existing.is_slot,
+                padstack_def_ref=existing.padstack_def_ref or vh.padstack_def_ref,
+                per_layer_diameters_mm=merged_diams,
+            )
+        else:
+            vias_out.append(
+                IPC2581ViaOrHole(
+                    name=vh.name,
+                    x_mm=vh.x_mm,
+                    y_mm=vh.y_mm,
+                    drill_x_mm=vh.drill_x_mm,
+                    drill_y_mm=vh.drill_y_mm,
+                    outer_diameter_mm=outer_d,
+                    plating_status="VIA",
+                    layer_refs=span_layers,
+                    span_from=s_from,
+                    span_to=s_to,
+                    net_name=net_name,
+                    rotation_deg=vh.rotation_deg,
+                    is_slot=vh.is_slot,
+                    padstack_def_ref=vh.padstack_def_ref,
+                    per_layer_diameters_mm=per_layer_diams,
+                )
+            )
+            via_out_index.setdefault(key, []).append(len(vias_out) - 1)
 
     # Synthesize vias from orphan <Pad padUsage="VIA"> if a file omitted <Hole platingStatus="VIA">
     for vkey, entries in via_pad_map.items():
@@ -2951,6 +3009,7 @@ def _parse_ipc2581_stream(stream: BinaryIO, source_path: str = "") -> IPC2581Doc
                 pad_link_by_hole_id[id(mh)] = (pad.component_ref, pad.pin, pad.net_name)
 
     holes_out: List[IPC2581ViaOrHole] = []
+    hole_out_index: Dict[Tuple[int, int], List[int]] = {}
     for oh in other_hole_items:
         span_layers, s_from, s_to = _resolve_hole_layers(oh)
         per_layer_diams = {}
@@ -2963,27 +3022,81 @@ def _parse_ipc2581_stream(stream: BinaryIO, source_path: str = "") -> IPC2581Doc
                         per_layer_diams[canon_lr] = d
         outer_d = max(per_layer_diams.values(), default=0.0)
         cref, pin, pnet = pad_link_by_hole_id.get(id(oh), ("", "", ""))
-        holes_out.append(
-            IPC2581ViaOrHole(
-                name=oh.name,
-                x_mm=oh.x_mm,
-                y_mm=oh.y_mm,
-                drill_x_mm=oh.drill_x_mm,
-                drill_y_mm=oh.drill_y_mm,
-                outer_diameter_mm=outer_d,
-                plating_status=oh.plating_status,
-                layer_refs=span_layers,
-                span_from=s_from,
-                span_to=s_to,
-                net_name=oh.net_name or pnet,
-                rotation_deg=oh.rotation_deg,
-                is_slot=oh.is_slot,
-                padstack_def_ref=oh.padstack_def_ref,
-                component_ref=cref,
-                pin=pin,
-                per_layer_diameters_mm=per_layer_diams,
+        oh_net = oh.net_name or pnet
+
+        h_key = (int(round(oh.x_mm * 200.0)), int(round(oh.y_mm * 200.0)))
+        span_key = _span_endpoints(span_layers, s_from, s_to)
+        oh_plating_u = (oh.plating_status or "").upper()
+        dup_idx: Optional[int] = None
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for e_idx in hole_out_index.get((h_key[0] + dx, h_key[1] + dy), ()):
+                    existing = holes_out[e_idx]
+                    if (
+                        math.hypot(existing.x_mm - oh.x_mm, existing.y_mm - oh.y_mm) <= 0.005
+                        and _span_endpoints(existing.layer_refs, existing.span_from, existing.span_to) == span_key
+                        and (existing.plating_status or "").upper() == oh_plating_u
+                        and existing.is_slot == oh.is_slot
+                    ):
+                        dup_idx = e_idx
+                        break
+                if dup_idx is not None:
+                    break
+            if dup_idx is not None:
+                break
+
+        if dup_idx is not None:
+            existing = holes_out[dup_idx]
+            merged_diams = dict(existing.per_layer_diameters_mm)
+            for lref, d in per_layer_diams.items():
+                if d > 0.0:
+                    merged_diams[lref] = max(merged_diams.get(lref, 0.0), d)
+            merged_drill_x = max(existing.drill_x_mm, oh.drill_x_mm)
+            merged_drill_y = max(existing.drill_y_mm, oh.drill_y_mm)
+            merged_outer_d = max([existing.outer_diameter_mm, outer_d, *merged_diams.values()])
+            merged_layers = existing.layer_refs if len(existing.layer_refs) >= len(span_layers) else span_layers
+            holes_out[dup_idx] = IPC2581ViaOrHole(
+                name=existing.name or oh.name,
+                x_mm=existing.x_mm,
+                y_mm=existing.y_mm,
+                drill_x_mm=merged_drill_x,
+                drill_y_mm=merged_drill_y,
+                outer_diameter_mm=merged_outer_d,
+                plating_status=existing.plating_status or oh.plating_status,
+                layer_refs=merged_layers,
+                span_from=existing.span_from or s_from,
+                span_to=existing.span_to or s_to,
+                net_name=existing.net_name or oh_net,
+                rotation_deg=existing.rotation_deg or oh.rotation_deg,
+                is_slot=existing.is_slot,
+                padstack_def_ref=existing.padstack_def_ref or oh.padstack_def_ref,
+                component_ref=existing.component_ref or cref,
+                pin=existing.pin or pin,
+                per_layer_diameters_mm=merged_diams,
             )
-        )
+        else:
+            holes_out.append(
+                IPC2581ViaOrHole(
+                    name=oh.name,
+                    x_mm=oh.x_mm,
+                    y_mm=oh.y_mm,
+                    drill_x_mm=oh.drill_x_mm,
+                    drill_y_mm=oh.drill_y_mm,
+                    outer_diameter_mm=outer_d,
+                    plating_status=oh.plating_status,
+                    layer_refs=span_layers,
+                    span_from=s_from,
+                    span_to=s_to,
+                    net_name=oh_net,
+                    rotation_deg=oh.rotation_deg,
+                    is_slot=oh.is_slot,
+                    padstack_def_ref=oh.padstack_def_ref,
+                    component_ref=cref,
+                    pin=pin,
+                    per_layer_diameters_mm=per_layer_diams,
+                )
+            )
+            hole_out_index.setdefault(h_key, []).append(len(holes_out) - 1)
 
     # Process Features on conductor vs documentation/Eco1/outline layers
     traces_out: List[IPC2581Trace] = []

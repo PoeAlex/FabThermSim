@@ -727,3 +727,102 @@ def test_altium_unreferenced_tht_pads_duplicated_across_layers():
     assert j3_2.layer_refs == ("Top Layer", "Bottom Layer")
 
 
+def test_duplicate_vias_and_holes_across_padstack_and_drill_layer_deduplicated():
+    """Verify duplicate vias/holes emitted in both PadStack/PadstackInstance and DRILL merge cleanly."""
+    xml_text = """<?xml version="1.0" encoding="UTF-8"?>
+    <IPC-2581 revision="C">
+      <Content roleRef="Owner">
+        <StepRef name="PCB"/>
+        <DictionaryStandard units="MILLIMETER">
+          <EntryStandard id="VIA_CIR"><Circle diameter="0.6"/></EntryStandard>
+          <EntryStandard id="PTH_CIR"><Circle diameter="1.6"/></EntryStandard>
+        </DictionaryStandard>
+      </Content>
+      <Ecad name="E">
+        <CadHeader units="MILLIMETER"/>
+        <CadData>
+          <Layer name="L1" layerFunction="CONDUCTOR" side="TOP"/>
+          <Layer name="In1" layerFunction="CONDUCTOR" side="INTERNAL"/>
+          <Layer name="In2" layerFunction="CONDUCTOR" side="INTERNAL"/>
+          <Layer name="L4" layerFunction="CONDUCTOR" side="BOTTOM"/>
+          <Layer name="DRILL" layerFunction="DRILL" side="ALL"/>
+          <Step name="PCB" type="BOARD">
+            <Package name="HDR1">
+              <Pin number="1"><Location x="0" y="0"/></Pin>
+            </Package>
+            <Component refDes="J1" packageRef="HDR1" layerRef="L1"><Location x="20.0" y="10.0"/></Component>
+            <LogicalNet name="PWR"><PinRef componentRef="J1" pin="1"/></LogicalNet>
+
+            <!-- Through via PadstackDef with only outer pads (inner pads stripped) -->
+            <PadstackDef name="PS_THRU_VIA">
+              <PadstackHoleDef diameter="0.3" platingStatus="VIA"/>
+              <PadstackPadDef layerRef="L1" padUse="VIA"><StandardPrimitiveRef id="VIA_CIR"/></PadstackPadDef>
+              <PadstackPadDef layerRef="L4" padUse="VIA"><StandardPrimitiveRef id="VIA_CIR"/></PadstackPadDef>
+            </PadstackDef>
+            <!-- Emitted at x=5.0024 (crosses 5um bucket boundary vs 5.0026 below) -->
+            <PadstackInstance padstackDefRef="PS_THRU_VIA" net="PWR" padUsage="VIA">
+              <Location x="5.0024" y="5.0"/>
+            </PadstackInstance>
+
+            <!-- Stacked blind + buried vias at identical (12.0, 8.0) with different spans -->
+            <PadstackDef name="PS_BLIND_L1_IN1">
+              <PadstackHoleDef diameter="0.2" platingStatus="VIA" spanFrom="L1" spanTo="In1"/>
+              <PadstackPadDef layerRef="L1" padUse="VIA"><StandardPrimitiveRef id="VIA_CIR"/></PadstackPadDef>
+              <PadstackPadDef layerRef="In1" padUse="VIA"><StandardPrimitiveRef id="VIA_CIR"/></PadstackPadDef>
+            </PadstackDef>
+            <PadstackDef name="PS_BURIED_IN1_IN2">
+              <PadstackHoleDef diameter="0.2" platingStatus="VIA" spanFrom="In1" spanTo="In2"/>
+              <PadstackPadDef layerRef="In1" padUse="VIA"><StandardPrimitiveRef id="VIA_CIR"/></PadstackPadDef>
+              <PadstackPadDef layerRef="In2" padUse="VIA"><StandardPrimitiveRef id="VIA_CIR"/></PadstackPadDef>
+            </PadstackDef>
+            <PadstackInstance padstackDefRef="PS_BLIND_L1_IN1" net="PWR" padUsage="VIA">
+              <Location x="12.0" y="8.0"/>
+            </PadstackInstance>
+            <PadstackInstance padstackDefRef="PS_BURIED_IN1_IN2" net="PWR" padUsage="VIA">
+              <Location x="12.0" y="8.0"/>
+            </PadstackInstance>
+
+            <!-- PTH hole in both PadStack and DRILL layer -->
+            <PadStack name="PS_J1" net="PWR">
+              <Location x="20.0" y="10.0"/>
+              <PinRef componentRef="J1" pin="1"/>
+              <LayerHole diameter="0.9" platingStatus="PLATED"/>
+              <LayerPad layerRef="L1" padUse="REGULAR"><StandardPrimitiveRef id="PTH_CIR"/></LayerPad>
+              <LayerPad layerRef="L4" padUse="REGULAR"><StandardPrimitiveRef id="PTH_CIR"/></LayerPad>
+            </PadStack>
+
+            <!-- Duplicate DRILL layer holes for the through via and J1.1 PTH -->
+            <LayerFeature layerRef="DRILL">
+              <Set>
+                <Hole name="V_DUP" diameter="0.3" platingStatus="VIA" x="5.0026" y="5.0"/>
+                <Hole name="H_DUP" diameter="0.9" platingStatus="PLATED" x="20.0" y="10.0"/>
+              </Set>
+            </LayerFeature>
+          </Step>
+        </CadData>
+      </Ecad>
+    </IPC-2581>
+    """
+    doc = parse_ipc2581_bytes(xml_text.encode("utf-8"))
+
+    # 1 through via (merged) + 2 stacked blind/buried vias = 3 total
+    assert len(doc.vias) == 3
+    thru_vias = [v for v in doc.vias if abs(v.x_mm - 5.0025) < 0.01]
+    assert len(thru_vias) == 1
+    assert thru_vias[0].net_name == "PWR"
+    assert thru_vias[0].outer_diameter_mm == pytest.approx(0.6)
+    assert thru_vias[0].drill_x_mm == pytest.approx(0.3)
+    assert thru_vias[0].layer_refs == ("L1", "In1", "In2", "L4")
+
+    stacked = [v for v in doc.vias if abs(v.x_mm - 12.0) < 0.01]
+    assert len(stacked) == 2
+    assert {v.layer_refs for v in stacked} == {("L1", "In1"), ("In1", "In2")}
+
+    # Duplicate PTH hole deduplicates to 1 while keeping component_ref and pin
+    assert len(doc.holes) == 1
+    assert doc.holes[0].component_ref == "J1"
+    assert doc.holes[0].pin == "1"
+    assert doc.holes[0].drill_x_mm == pytest.approx(0.9)
+
+
+
