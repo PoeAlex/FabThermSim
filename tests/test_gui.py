@@ -434,13 +434,49 @@ class _FakeButton(_FakeWindow):
         pass
 
 
+class _FakeScrolledWindow(_FakeWindow):
+    def __init__(self, parent, **kwargs) -> None:
+        super().__init__(parent, **kwargs)
+        self._scroll_rate = (0, 0)
+        self._fit_inside_called = False
+
+    def SetScrollRate(self, xstep: int, ystep: int) -> None:
+        self._scroll_rate = (int(xstep), int(ystep))
+
+    def FitInside(self) -> None:
+        self._fit_inside_called = True
+
+
+class _FakeGauge(_FakeWindow):
+    def __init__(self, parent, range: int = 100, style: int = 0, **kwargs) -> None:
+        super().__init__(parent, **kwargs)
+        self._range = int(range)
+        self._value = 0
+
+    def SetValue(self, value: int) -> None:
+        self._value = int(value)
+
+    def GetValue(self) -> int:
+        return self._value
+
+    def SetRange(self, range_val: int) -> None:
+        self._range = int(range_val)
+
+
 class _FakeNotebook(_FakeWindow):
     def __init__(self, parent, **kwargs) -> None:
         super().__init__(parent, **kwargs)
         self.pages = []
+        self._selection = 0
 
     def AddPage(self, page, caption: str) -> None:
         self.pages.append((page, caption))
+
+    def GetSelection(self) -> int:
+        return self._selection
+
+    def SetSelection(self, idx: int) -> None:
+        self._selection = int(idx)
 
 
 class _FakeCollapsiblePane(_FakeWindow):
@@ -474,6 +510,35 @@ class _FakeMenu:
 
     def Destroy(self) -> None:
         pass
+
+
+class _FakeSplitterWindow(_FakeWindow):
+    def __init__(self, parent=None, style: int = 0, **kwargs) -> None:
+        super().__init__(parent, **kwargs)
+        self.style = style
+        self.min_pane_size = 0
+        self.sash_gravity = 0.0
+        self.sash_position = 0
+        self.win1 = None
+        self.win2 = None
+
+    def SetMinimumPaneSize(self, min_size: int) -> None:
+        self.min_pane_size = int(min_size)
+
+    def SetSashGravity(self, gravity: float) -> None:
+        self.sash_gravity = float(gravity)
+
+    def SplitVertically(self, win1, win2, sash_position: int = 0) -> bool:
+        self.win1 = win1
+        self.win2 = win2
+        self.sash_position = int(sash_position)
+        return True
+
+    def SetSashPosition(self, pos: int) -> None:
+        self.sash_position = max(self.min_pane_size, int(pos))
+
+    def GetSashPosition(self) -> int:
+        return self.sash_position
 
 
 class _FakeMenuBar:
@@ -541,6 +606,15 @@ class _FakeWx:
     TE_MULTILINE = 0x01
     TE_READONLY = 0x02
     TE_DONTWRAP = 0x04
+    HSCROLL = 0x40000000
+    VSCROLL = 0x80000000
+    CP_DEFAULT_STYLE = 0x01
+    CP_NO_TLW_RESIZE = 0x02
+    GA_HORIZONTAL = 0x04
+    ST_ELLIPSIZE_END = 0x04
+    SP_LIVE_UPDATE = 0x0080
+    SP_3D = 0x0100
+    FONTFAMILY_TELETYPE = 75
     LC_REPORT = 0x4000
     LIST_NEXT_ALL = 0
     LIST_STATE_SELECTED = 1
@@ -574,6 +648,7 @@ class _FakeWx:
     EVT_SPINCTRLDOUBLE = "EVT_SPINCTRLDOUBLE"
     EVT_TEXT = "EVT_TEXT"
     EVT_TIMER = "EVT_TIMER"
+    EVT_SPLITTER_SASH_POS_CHANGED = "EVT_SPLITTER_SASH_POS_CHANGED"
     WXK_RETURN = 13
     WXK_ESCAPE = 27
     WXK_BACK = 8
@@ -587,10 +662,14 @@ class _FakeWx:
     Dialog = _FakeDialog
     Window = _FakeWindow
     Panel = _FakeWindow
+    ScrolledWindow = _FakeScrolledWindow
+    Gauge = _FakeGauge
     Notebook = _FakeNotebook
     CollapsiblePane = _FakeCollapsiblePane
     BoxSizer = _FakeSizer
+    WrapSizer = _FakeSizer
     StaticBoxSizer = _FakeStaticBoxSizer
+    SplitterWindow = _FakeSplitterWindow
     Sizer = _FakeSizer
     StaticText = _FakeStaticText
     StaticLine = _FakeWindow
@@ -1540,4 +1619,71 @@ def test_gui_accepts_0_01_mm_resolution_and_clears_caches_before_large_run(
     assert observed["op_val"] is None
     assert observed["elec_val"] is None
     assert observed["fac_val"] is None
+    dlg.close_callback()
+
+
+def test_save_settings_callback_accepts_optional_path_and_returns_true(
+    fake_wx: _FakeWx, gui_board_xml: Path, tmp_path: Path
+):
+    """Verify save_settings_callback(settings, path) writes JSON and returns True."""
+    ctrl = gui.StandaloneThermalController(wx_module=fake_wx)
+    ctrl.load_file(gui_board_xml)
+    ctrl.set_heatsink_side("top")
+
+    kwargs = ctrl.build_settings_dialog_kwargs()
+    assert "stack_info" in kwargs
+    assert isinstance(kwargs["stack_info"], dict)
+    saver = kwargs["save_settings_callback"]
+
+    custom_path = tmp_path / "exported_settings.json"
+    ok = saver({"res": 0.25, "time": 12.0}, str(custom_path))
+    assert ok is True
+    assert custom_path.is_file()
+    saved = json.loads(custom_path.read_text(encoding="utf-8"))
+    assert saved["res"] == pytest.approx(0.25)
+    assert saved["heatsink_side"] == "top"
+
+    # Single-argument invocation still works too
+    assert saver({"res": 0.5}) is True
+
+
+def test_fabthermsim_frame_uses_resizable_splitter_window(
+    fake_wx: _FakeWx, gui_board_xml: Path
+):
+    """Verify FabThermSimFrame hosts left/right panes in a resizable SplitterWindow."""
+    ctrl = gui.StandaloneThermalController(wx_module=fake_wx)
+    FrameCls = gui.create_main_frame_class(fake_wx)
+    frame = FrameCls(ctrl)
+    try:
+        assert frame.splitter is not None
+        assert frame.splitter.win1 is frame.left_pane
+        assert frame.splitter.win2 is frame.right_pane
+        assert frame.splitter.min_pane_size >= 200
+        assert frame.splitter.sash_gravity == pytest.approx(0.4)
+        frame.splitter.SetSashPosition(340)
+        assert frame.splitter.GetSashPosition() == 340
+        assert frame.load_board_file(str(gui_board_xml)) is True
+        assert "F.Cu" in frame.txt_stackup.GetValue()
+    finally:
+        frame.Destroy()
+
+
+def test_default_output_dir_uses_loaded_ipc_board_directory(
+    fake_wx: _FakeWx, gui_board_xml: Path, tmp_path: Path
+):
+    """Default output folder should always follow the loaded IPC-2581 board's directory."""
+    stale_dir = tmp_path / "stale_other_board_results"
+    stale_dir.mkdir(parents=True, exist_ok=True)
+
+    ctrl = gui.StandaloneThermalController(wx_module=fake_wx)
+    ctrl.plugin._save_settings({"output_dir": str(stale_dir)})
+    ctrl.load_file(gui_board_xml)
+
+    expected_dir = str(gui_board_xml.resolve().parent / "ThermalSim_results")
+    kwargs = ctrl.build_settings_dialog_kwargs()
+    assert kwargs["default_output_dir"] == expected_dir
+    assert kwargs["defaults"]["output_dir"] == expected_dir
+
+    dlg = ctrl.open_settings_dialog()
+    assert dlg.output_dir_input.GetValue() == expected_dir
     dlg.close_callback()

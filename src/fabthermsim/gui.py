@@ -557,21 +557,18 @@ class StandaloneThermalController:
 
     def _default_output_dir(self) -> str:
         """Compute default output folder adjacent to the loaded board."""
-        board_dir = os.path.dirname(self.board_path) if self.board_path else ""
-        default_dir = (
-            os.path.join(board_dir, "ThermalSim_results")
-            if board_dir
-            else os.path.join(
-                os.path.expanduser("~"), "Documents", "ThermalSim_results"
-            )
-        )
+        board_dir = os.path.dirname(os.path.abspath(self.board_path)) if self.board_path else ""
+        if board_dir:
+            return os.path.join(board_dir, "ThermalSim_results")
         last_settings = self.plugin._load_settings()
         saved_out = (
             last_settings.get("output_dir") if isinstance(last_settings, dict) else None
         )
         if saved_out and os.path.isdir(saved_out):
             return str(saved_out)
-        return default_dir
+        return os.path.join(
+            os.path.expanduser("~"), "Documents", "ThermalSim_results"
+        )
 
     def pick_pads(
         self,
@@ -620,6 +617,8 @@ class StandaloneThermalController:
         if not isinstance(defaults, dict):
             defaults = {}
         defaults = dict(defaults)
+        if self.board_path:
+            defaults["output_dir"] = default_output_dir
         if selected_descs:
             defaults.pop("power_pads", None)
         if self.heatsink_regions:
@@ -656,10 +655,12 @@ class StandaloneThermalController:
                 gc.collect()
             return self.plugin.generate_preview(eff_settings, layers)
 
-        def save_settings_callback(settings: Dict[str, Any]) -> None:
+        def save_settings_callback(
+            settings: Dict[str, Any], path: Optional[str] = None
+        ) -> bool:
             eff_settings = dict(settings or {})
             eff_settings["heatsink_side"] = self.heatsink_side
-            self.plugin._save_settings(eff_settings)
+            return bool(self.plugin._save_settings(eff_settings, path))
 
         def run_callback(settings: Dict[str, Any]) -> None:
             eff_settings = dict(settings or {})
@@ -764,6 +765,7 @@ class StandaloneThermalController:
             "defer_initial_preflight": True,
             "stackup_thickness_mm": stackup_thickness_mm,
             "board_pads": self.board_pads,
+            "stack_info": stack_info,
         }
 
     def open_settings_dialog(self, parent_window: Optional[Any] = None) -> Any:
@@ -807,7 +809,10 @@ class StandaloneThermalController:
             board_size_mm=kwargs["board_size_mm"],
             defer_initial_preflight=kwargs["defer_initial_preflight"],
             stackup_thickness_mm=kwargs["stackup_thickness_mm"],
-            optional_kwargs={"board_pads": kwargs["board_pads"]},
+            optional_kwargs={
+                "board_pads": kwargs["board_pads"],
+                "stack_info": kwargs["stack_info"],
+            },
         )
         self.plugin.settings_dialog = dlg
         try:
@@ -1235,29 +1240,54 @@ def create_main_frame_class(wx: Any) -> type:
 
         def _build_ui(self) -> None:
             panel = wx.Panel(self)
-            split = wx.BoxSizer(wx.HORIZONTAL)
+            use_splitter = hasattr(wx, "SplitterWindow")
+            if use_splitter:
+                split_style = getattr(wx, "SP_LIVE_UPDATE", 0) | getattr(wx, "SP_3D", 0)
+                self.splitter = wx.SplitterWindow(panel, style=split_style)
+                self.left_pane = wx.Panel(self.splitter)
+                self.right_pane = wx.Panel(self.splitter)
+            else:
+                self.splitter = None
+                self.left_pane = panel
+                self.right_pane = panel
+
+            left_parent = self.left_pane
+            right_parent = self.right_pane
+            ellip_style = getattr(wx, "ST_ELLIPSIZE_END", 0)
 
             # Left pane: file loader, board/stackup summary, and actions
             left = wx.BoxSizer(wx.VERTICAL)
 
-            file_box = wx.StaticBoxSizer(wx.HORIZONTAL, panel, "IPC-2581 Board")
+            file_box = wx.StaticBoxSizer(wx.HORIZONTAL, left_parent, "IPC-2581 Board")
             file_parent = file_box.GetStaticBox()
             self.txt_board_path = wx.TextCtrl(
                 file_parent, value="", style=getattr(wx, "TE_READONLY", 0)
             )
+            if hasattr(self.txt_board_path, "SetMinSize"):
+                self.txt_board_path.SetMinSize((80, -1))
             file_box.Add(self.txt_board_path, 1, wx.EXPAND | wx.ALL, 6)
             self.btn_open = wx.Button(file_parent, label="Open IPC-2581...")
             self.btn_open.Bind(wx.EVT_BUTTON, self._on_open_file)
             file_box.Add(self.btn_open, 0, wx.ALL, 6)
             left.Add(file_box, 0, wx.EXPAND | wx.ALL, 8)
 
-            summary_box = wx.StaticBoxSizer(wx.VERTICAL, panel, "Board & Stackup Summary")
+            summary_box = wx.StaticBoxSizer(wx.VERTICAL, left_parent, "Board & Stackup Summary")
             summary_parent = summary_box.GetStaticBox()
-            self.lbl_dimensions = wx.StaticText(summary_parent, label="No board loaded.")
+            self.lbl_dimensions = wx.StaticText(
+                summary_parent, label="No board loaded.", style=ellip_style
+            )
+            if hasattr(self.lbl_dimensions, "SetMinSize"):
+                self.lbl_dimensions.SetMinSize((80, -1))
             summary_box.Add(self.lbl_dimensions, 0, wx.EXPAND | wx.ALL, 6)
-            self.lbl_counts = wx.StaticText(summary_parent, label="")
+            self.lbl_counts = wx.StaticText(summary_parent, label="", style=ellip_style)
+            if hasattr(self.lbl_counts, "SetMinSize"):
+                self.lbl_counts.SetMinSize((80, -1))
             summary_box.Add(self.lbl_counts, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
-            self.lbl_engine_status = wx.StaticText(summary_parent, label="")
+            self.lbl_engine_status = wx.StaticText(
+                summary_parent, label="", style=ellip_style
+            )
+            if hasattr(self.lbl_engine_status, "SetMinSize"):
+                self.lbl_engine_status.SetMinSize((80, -1))
             try:
                 eng_font = self.lbl_engine_status.GetFont()
                 eng_font.SetWeight(wx.FONTWEIGHT_BOLD)
@@ -1271,7 +1301,10 @@ def create_main_frame_class(wx: Any) -> type:
             self.lbl_selected_pads = wx.StaticText(
                 summary_parent,
                 label="Click or drag-select pads on the board, then use 'Add Selected' in Simulation Settings.",
+                style=ellip_style,
             )
+            if hasattr(self.lbl_selected_pads, "SetMinSize"):
+                self.lbl_selected_pads.SetMinSize((80, -1))
             sel_row.Add(
                 self.lbl_selected_pads, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6
             )
@@ -1306,33 +1339,51 @@ def create_main_frame_class(wx: Any) -> type:
                 wx.EVT_CHOICE, self._on_heatsink_side_changed
             )
             hs_row.Add(self.heatsink_side_choice, 0, wx.RIGHT, 8)
-            self.lbl_heatsink_hint = wx.StaticText(summary_parent, label="")
+            self.lbl_heatsink_hint = wx.StaticText(
+                summary_parent, label="", style=ellip_style
+            )
+            if hasattr(self.lbl_heatsink_hint, "SetMinSize"):
+                self.lbl_heatsink_hint.SetMinSize((80, -1))
             hs_row.Add(self.lbl_heatsink_hint, 1, wx.ALIGN_CENTER_VERTICAL)
             summary_box.Add(hs_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
 
-            te_style = getattr(wx, "TE_MULTILINE", 0) | getattr(wx, "TE_READONLY", 0)
+            te_style = (
+                getattr(wx, "TE_MULTILINE", 0)
+                | getattr(wx, "TE_READONLY", 0)
+                | getattr(wx, "TE_DONTWRAP", 0)
+                | getattr(wx, "HSCROLL", 0)
+            )
             self.txt_stackup = wx.TextCtrl(summary_parent, value="", style=te_style)
-            self.txt_stackup.SetMinSize((340, 220))
+            self.txt_stackup.SetMinSize((180, 140))
+            try:
+                stack_font = self.txt_stackup.GetFont()
+                if hasattr(wx, "FONTFAMILY_TELETYPE") and hasattr(stack_font, "SetFamily"):
+                    stack_font.SetFamily(wx.FONTFAMILY_TELETYPE)
+                    self.txt_stackup.SetFont(stack_font)
+            except Exception:
+                pass
             summary_box.Add(self.txt_stackup, 1, wx.EXPAND | wx.ALL, 6)
             left.Add(summary_box, 1, wx.EXPAND | wx.LEFT | wx.RIGHT, 8)
 
-            actions = wx.BoxSizer(wx.HORIZONTAL)
-            self.btn_heatsink = wx.Button(panel, label="Define Heatsink Region(s)...")
+            if hasattr(wx, "WrapSizer"):
+                actions = wx.WrapSizer(wx.HORIZONTAL)
+            else:
+                actions = wx.BoxSizer(wx.HORIZONTAL)
+            self.btn_heatsink = wx.Button(left_parent, label="Define Heatsink Region(s)...")
             self.btn_heatsink.Bind(wx.EVT_BUTTON, self._on_define_heatsink)
-            actions.Add(self.btn_heatsink, 0, wx.RIGHT, 8)
-            actions.AddStretchSpacer()
-            self.btn_configure = wx.Button(panel, label="Configure && Run Simulation...")
+            actions.Add(self.btn_heatsink, 0, wx.ALL, 4)
+            if not hasattr(wx, "WrapSizer"):
+                actions.AddStretchSpacer()
+            self.btn_configure = wx.Button(left_parent, label="Configure && Run Simulation...")
             self.btn_configure.Bind(wx.EVT_BUTTON, self._on_open_settings)
-            actions.Add(self.btn_configure, 0, wx.RIGHT, 8)
-            self.btn_close = wx.Button(panel, label="Close")
+            actions.Add(self.btn_configure, 0, wx.ALL, 4)
+            self.btn_close = wx.Button(left_parent, label="Close")
             self.btn_close.Bind(wx.EVT_BUTTON, self._on_close_menu)
-            actions.Add(self.btn_close, 0)
-            left.Add(actions, 0, wx.EXPAND | wx.ALL, 8)
-
-            split.Add(left, 2, wx.EXPAND)
+            actions.Add(self.btn_close, 0, wx.ALL, 4)
+            left.Add(actions, 0, wx.EXPAND | wx.ALL, 4)
 
             # Right pane: Interactive 2D PCB Viewer
-            viewer_box = wx.StaticBoxSizer(wx.VERTICAL, panel, "Interactive 2D PCB Viewer")
+            viewer_box = wx.StaticBoxSizer(wx.VERTICAL, right_parent, "Interactive 2D PCB Viewer")
             viewer_parent = viewer_box.GetStaticBox()
             self.board_viewer = BoardViewerWidget(
                 viewer_parent,
@@ -1345,9 +1396,38 @@ def create_main_frame_class(wx: Any) -> type:
                 on_heatsink_changed=self._on_viewer_heatsink_changed,
             )
             viewer_box.Add(self.board_viewer, 1, wx.EXPAND | wx.ALL, 4)
-            split.Add(viewer_box, 3, wx.EXPAND | wx.TOP | wx.BOTTOM | wx.RIGHT, 8)
 
-            panel.SetSizer(split)
+            if use_splitter and self.splitter is not None:
+                self.left_pane.SetSizer(left)
+                right_sizer = wx.BoxSizer(wx.VERTICAL)
+                right_sizer.Add(viewer_box, 1, wx.EXPAND | wx.ALL, 6)
+                self.right_pane.SetSizer(right_sizer)
+                self.splitter.SetMinimumPaneSize(260)
+                if hasattr(self.splitter, "SetSashGravity"):
+                    self.splitter.SetSashGravity(0.4)
+                self.splitter.SplitVertically(self.left_pane, self.right_pane, 460)
+                sash_evt = getattr(wx, "EVT_SPLITTER_SASH_POS_CHANGED", None)
+                if sash_evt is not None:
+                    self.splitter.Bind(sash_evt, self._on_splitter_changed)
+                root_sizer = wx.BoxSizer(wx.VERTICAL)
+                root_sizer.Add(self.splitter, 1, wx.EXPAND)
+                panel.SetSizer(root_sizer)
+            else:
+                split = wx.BoxSizer(wx.HORIZONTAL)
+                split.Add(left, 2, wx.EXPAND)
+                split.Add(viewer_box, 3, wx.EXPAND | wx.TOP | wx.BOTTOM | wx.RIGHT, 8)
+                panel.SetSizer(split)
+
+        def _on_splitter_changed(self, event: Any) -> None:
+            try:
+                self.left_pane.Layout()
+                self.right_pane.Layout()
+            except Exception:
+                pass
+            try:
+                event.Skip()
+            except Exception:
+                pass
 
         def _update_selected_pads_label(self) -> None:
             """Refresh the compact summary of pads selected on the 2D board."""
@@ -1357,19 +1437,22 @@ def create_main_frame_class(wx: Any) -> type:
                     self.controller.board is not None and bool(descs)
                 )
             if not descs:
-                self.lbl_selected_pads.SetLabel(
+                msg = (
                     "Selected on board: none — click or drag-select pads on the board, "
                     "then use 'Add Selected' in Simulation Settings."
                 )
-                return
-            preview = ", ".join(
-                _format_pad_descriptor_label(d) for d in descs[:6]
-            )
-            if len(descs) > 6:
-                preview += f", +{len(descs) - 6} more"
-            self.lbl_selected_pads.SetLabel(
-                f"Selected on board ({len(descs)}): {preview}"
-            )
+            else:
+                preview = ", ".join(
+                    _format_pad_descriptor_label(d) for d in descs[:6]
+                )
+                if len(descs) > 6:
+                    preview += f", +{len(descs) - 6} more"
+                msg = f"Selected on board ({len(descs)}): {preview}"
+            self.lbl_selected_pads.SetLabel(msg)
+            if hasattr(self.lbl_selected_pads, "SetToolTip"):
+                self.lbl_selected_pads.SetToolTip(msg)
+            if hasattr(self, "left_pane") and hasattr(self.left_pane, "Layout"):
+                self.left_pane.Layout()
 
         def _refresh_engine_status(self) -> Dict[str, Any]:
             """Update the compute engine status label and styling."""
@@ -1425,12 +1508,15 @@ def create_main_frame_class(wx: Any) -> type:
             layers = summary.get("layers") or []
             thick = summary.get("board_thickness_mm")
             thick_txt = f" | Laminate {float(thick):.3f} mm" if thick else ""
-            self.lbl_dimensions.SetLabel(
+            dim_txt = (
                 f"{summary.get('board_name', '')}: {w_mm:.2f} x {h_mm:.2f} mm "
                 f"(origin {x0:.2f}, {y0:.2f} mm) | {summary.get('layer_count', 0)} copper layers "
                 f"({', '.join(layers)}){thick_txt}"
             )
-            self.lbl_counts.SetLabel(
+            self.lbl_dimensions.SetLabel(dim_txt)
+            if hasattr(self.lbl_dimensions, "SetToolTip"):
+                self.lbl_dimensions.SetToolTip(dim_txt)
+            counts_txt = (
                 f"Components: {summary.get('component_count', 0)} | "
                 f"Pads: {summary.get('pad_count', 0)} | "
                 f"Nets: {summary.get('net_count', 0)} | "
@@ -1439,20 +1525,29 @@ def create_main_frame_class(wx: Any) -> type:
                 f"({summary.get('native_eco1_count', 0)} native, "
                 f"{summary.get('custom_heatsink_count', 0)} custom)"
             )
+            self.lbl_counts.SetLabel(counts_txt)
+            if hasattr(self.lbl_counts, "SetToolTip"):
+                self.lbl_counts.SetToolTip(counts_txt)
             self._update_selected_pads_label()
             side_lbl = _heatsink_side_label(self.controller.heatsink_side)
             if summary.get("total_eco1_count", 0) == 0:
-                self.lbl_heatsink_hint.SetLabel(
+                hint_txt = (
                     f"Side: {side_lbl} | Tip: No User.Eco1 shapes detected. "
                     "Use 'Heatsink Rect', 'Heatsink Poly', or 'Define Heatsink Region(s)...'."
                 )
             else:
-                self.lbl_heatsink_hint.SetLabel(
+                hint_txt = (
                     f"Side: {side_lbl} | User.Eco1 thermal-pad boundary shapes ready."
                 )
+            self.lbl_heatsink_hint.SetLabel(hint_txt)
+            if hasattr(self.lbl_heatsink_hint, "SetToolTip"):
+                self.lbl_heatsink_hint.SetToolTip(hint_txt)
             self.txt_stackup.SetValue(
                 self.controller.stackup_details or "Stackup details unavailable."
             )
+            if hasattr(self, "left_pane") and hasattr(self.left_pane, "Layout"):
+                self.left_pane.Layout()
+            self.Layout()
             if hasattr(self, "board_viewer"):
                 self.board_viewer.set_view_model(
                     self.controller.view_model,
