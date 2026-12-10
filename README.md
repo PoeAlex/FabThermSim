@@ -1,6 +1,17 @@
 # FabThermSim
 
-**Standalone IPC-2581 PCB Thermal & DC-Current Simulator** powered by [`KiCad_Thermal_Sim`](https://github.com/PoeAlex/KiCad_Thermal_Sim) (`v0.5.7+`) as an unmodified upstream git submodule.
+**Standalone IPC-2581 PCB Thermal & DC-Current Simulator** powered by [`KiCad_Thermal_Sim`](https://github.com/PoeAlex/KiCad_Thermal_Sim) (`v0.6.0+`) as an unmodified upstream git submodule.
+
+## What's New in v0.2.0
+
+- **Synced `KiCad_Thermal_Sim v0.6.0`**:
+  - Multi-pad heat-source groups (`Area` / `Equal` distribution) with optional **`R_th,jc`** coupled as a **0D junction node** directly in the thermal solver (eliminating artificial `T_j < T_pad,max` uniform-flux artifacts; `R_th,jc` remains fully optional).
+  - HTML report overhaul: visual stackup diagram, **Custom Stackup** header pill, interactive per-pad transient temperature chart (**Hotspot / Average / Junction (`T_j`)** toggle, legend filtering, and CSV export), and editable self-saving report notes (`Ctrl+S`, file-handle caching, auto-save).
+  - In-dialog **Report Notes** tab (stays editable while solving via the inline footer progress bar), **Edit Report** live-save server, and **Custom Stackup** thickness override tab.
+- **FabThermSim GUI & IPC-2581 Improvements**:
+  - Default simulation output folder automatically resolves to the loaded IPC-2581 board's directory.
+  - Resizable main workspace splitter and full `stack_info` propagation into the **Stackup** tab.
+  - Deduplication of IPC-2581 vias and holes across `PadStack` and `DRILL` layers.
 
 ## Highlights
 
@@ -10,10 +21,11 @@
   - DC current-flow Joule heating solver (pad-to-pad flows, equipotential sharing, 12-level `int64` Geometric-Aggregation `float32` Galerkin Multigrid PCG accelerated by ABI v6 OpenMP CSR kernels `connected_components`, `spmv`, `jacobi_smooth`, `galerkin_coarsen`, pure-NumPy dense Cholesky/solve for `<= 1500`-node nets & coarse levels, 2-pass electro-thermal coupling, via barrel current density & peak-gap diagnostics)
   - **Zero-SciPy Runtime**: Requires only `numpy` and `matplotlib` (optional `wxPython` for the desktop GUI)
   - Universal Native C++/OpenMP v6 acceleration for Windows (`thermalsim_core.dll`), Linux (`libthermalsim_core.so`), and macOS Universal2 (`libthermalsim_core.dylib`), featuring Compact Low-RAM operators, symmetric Red-Black Z-line Thomas smoother, OpenMP CSR electrical kernels, 64-thread OpenMP cap, x86-64 AVX2/FMA build flags, and automatic pure-NumPy fallback
-  - Automatic stackup extraction from IPC-2581 (with optional manual override)
+  - Automatic stackup extraction from IPC-2581 (with optional manual override in the **Stackup** tab) and IPC-2581 via/hole deduplication across `PadStack` and `DRILL` layers
+  - Multi-pad heat-source groups (`Area` / `Equal`) with optional solver-coupled 0D junction nodes (`R_th,jc` / `T_j` / `R_th,ja`)
   - Heatsink / thermal-pad boundary support (from IPC-2581 layers or explicit CLI/GUI rectangle & polygon regions, attachable to **Bottom (`B.Cu`)** or **Top (`F.Cu`)** via `--heatsink-side`, with automatic `<board>.fabthermsim.json` sidecar persistence, `Save...`/`Load...` presets, `--heatsink-file`, and per-run `heatsink_geometry.json` snapshots)
-  - Interactive HTML report, thermal & current-density plots, `summary.json`, parameter sweeps, and run comparisons
-- **CLI & Standalone Desktop GUI**: Headless JSON CLI (`fabthermsim`) and optional wxPython desktop GUI (`fabthermsim-gui`, or direct `FabThermSim.py` in release bundles) featuring an embedded **Interactive 2D PCB Viewer** for direct pad selection, net highlighting, heatsink side selection, and mouse-drag/connected-point heatsink region drawing.
+  - Interactive HTML report (visual stackup diagram, per-pad transient chart with CSV export, editable self-saving notes), thermal & current-density plots, `summary.json`, parameter sweeps, and run comparisons
+- **CLI & Standalone Desktop GUI**: Headless JSON CLI (`fabthermsim`) and optional wxPython desktop GUI (`fabthermsim-gui`, or direct `FabThermSim.py` in release bundles) featuring a resizable split workspace, live **Report Notes** tab, and an embedded **Interactive 2D PCB Viewer** for direct pad selection, net highlighting, heatsink side selection, and mouse-drag/connected-point heatsink region drawing.
 
 ## Installation
 

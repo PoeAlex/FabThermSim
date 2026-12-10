@@ -32,7 +32,7 @@ def test_read_project_and_upstream_versions() -> None:
 
     mod = _load_packager_module()
     version = mod.read_project_version(REPO_ROOT / "pyproject.toml")
-    assert version == "0.1.9"
+    assert version == "0.2.0"
     assert fabthermsim.__version__ == version
     upstream_ver = mod.read_upstream_version(REPO_ROOT / "upstream" / "KiCad_Thermal_Sim")
     assert upstream_ver != "unknown"
@@ -258,7 +258,7 @@ def test_build_release_zip_synthetic_tree_without_git_or_native_bin(tmp_path: Pa
     (fake_repo / "scripts" / "build_release_zip.py").write_text("# zip\n", encoding="utf-8")
 
     (upstream / "__init__.py").write_text("# upstream\n", encoding="utf-8")
-    (upstream / "headless_api.py").write_text('PLUGIN_VERSION = "0.5.9"\n', encoding="utf-8")
+    (upstream / "headless_api.py").write_text('PLUGIN_VERSION = "0.6.0"\n', encoding="utf-8")
     (upstream / "run_tests.py").write_text("# dev only\n", encoding="utf-8")
     (upstream / "thermalsim_cli.py").write_text("# upstream cli\n", encoding="utf-8")
     (upstream / "dependency_installer.py").write_text("# installer\n", encoding="utf-8")
@@ -273,7 +273,7 @@ def test_build_release_zip_synthetic_tree_without_git_or_native_bin(tmp_path: Pa
     assert summary["version"] == "9.9.9"
     assert summary["metadata"]["commit_sha"] == "unknown"
     assert summary["metadata"]["upstream_submodule_sha"] == "unknown"
-    assert summary["metadata"]["upstream_version"] == "0.5.9"
+    assert summary["metadata"]["upstream_version"] == "0.6.0"
     assert summary["metadata"]["native_binaries_included"] == []
 
     with zipfile.ZipFile(summary["zip_path"], "r") as zf:
