@@ -2,6 +2,13 @@
 
 **Standalone IPC-2581 PCB Thermal & DC-Current Simulator** powered by [`KiCad_Thermal_Sim`](https://github.com/PoeAlex/KiCad_Thermal_Sim) (`v0.6.0+`) as an unmodified upstream git submodule.
 
+## What's New in v0.2.1
+
+- **Synced `KiCad_Thermal_Sim v0.6.1`**:
+  - **Closed Enclosure Mode (`environment_mode` / `--environment-mode`)**: Couples top (`h_conv`) and uncovered bottom (`h_conv_bottom`) surfaces directly to the 0D enclosure/heatsink sink node (or fixed enclosure temperature) so 100% of PCB heat flows through the enclosure (`T_hs = T_amb + R_th,hs * P_total`), working both with and without a TIM pad, with TIM-pad vs. internal convection breakdown in the HTML report and `summary.json`.
+  - **Specific Blocking Input Feedback**: Per-field GUI validation and detailed preflight messages identify exact invalid fields, missing pad names, unbalanced current nets (with amp imbalance), invalid power/PWL sources, and unwritable output paths.
+  - **Automatic Settings Snapshot per Run**: Every GUI and headless simulation run automatically saves `thermal_sim_settings.json` inside its output directory alongside the report and results.
+
 ## What's New in v0.2.0
 
 - **Synced `KiCad_Thermal_Sim v0.6.0`**:
