@@ -36,6 +36,7 @@ _ENGINE_RUNTIME_PY_MODULES = (
     "geometry_mapper.py",
     "gui_dialogs.py",
     "headless_api.py",
+    "indexed_grid.py",
     "native_core.py",
     "pwl_parser.py",
     "simulation_core.py",
@@ -43,6 +44,7 @@ _ENGINE_RUNTIME_PY_MODULES = (
     "thermal_plugin.py",
     "thermal_report.py",
     "thermal_solver.py",
+    "transient.py",
     "visualization.py",
     "workflow.py",
 )

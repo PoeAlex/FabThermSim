@@ -2,6 +2,13 @@
 
 **Standalone IPC-2581 PCB Thermal & DC-Current Simulator** powered by [`KiCad_Thermal_Sim`](https://github.com/PoeAlex/KiCad_Thermal_Sim) (`v0.6.0+`) as an unmodified upstream git submodule.
 
+## What's New in v0.2.2
+
+- **Synced `KiCad_Thermal_Sim v0.6.2`**:
+  - **Faster & Leaner Solver**: Spacing-aware multigrid coarsening (~40–50% fewer PCG iterations), lossless indexed column compression (`indexed_grid.py`) with dictionary-level Thomas factorization, fused native PCG direction updates, and active-edge native polygon rasterization.
+  - **Improved Board & Transient Physics**: Sub-cell board outlines/cutouts & `Eco1.User` contacts, narrow trace copper fractions, via barrel height & heat capacity, anisotropic FR4 / custom material overrides, incremental transient electro-thermal feedback, optional 0D die thermal capacity (`junction_capacity_j_k`), fixed-offset sink `R_th,self`, and peak-vs-final transient reporting.
+  - **GUI & Workflow**: Decimal comma support, Undo/Redo, reversible Group/Ungroup, persistent Pad Picker selection while filtering, quick flow pair/swap, automatic transient mode for PWL profiles, stackup cross-section preview, and memory pressure preflight warnings.
+
 ## What's New in v0.2.1
 
 - **Synced `KiCad_Thermal_Sim v0.6.1`**:

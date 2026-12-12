@@ -51,5 +51,5 @@ If an upstream contract test fails after pulling a newer upstream release, updat
 - **Repository**: `https://github.com/PoeAlex/KiCad_Thermal_Sim.git`
 - **Tracked Branch**: `master`
 - **Initial Pin**: `v0.5.3` (`32e8028`)
-- **Current Pin**: `v0.6.1` (`7bea4ef`)
+- **Current Pin**: `v0.6.2` (`d484618`)
 - **Native Core ABI**: `v6` (`thermalsim_core.cpp` with OpenMP)

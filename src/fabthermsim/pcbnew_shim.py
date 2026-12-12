@@ -20,6 +20,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tupl
 # ---------------------------------------------------------------------------
 IU_PER_MM: float = 1_000_000.0
 MM_PER_IU: float = 1e-6
+ERROR_INSIDE: int = 0
 
 
 def FromMM(mm: float) -> int:
@@ -803,6 +804,7 @@ def _create_shim_module() -> ModuleType:
     ):
         setattr(mod, symbol.__name__, symbol)
     setattr(mod, "BOX2I", BOX2I)
+    setattr(mod, "ERROR_INSIDE", ERROR_INSIDE)
     return mod
 
 
@@ -899,6 +901,7 @@ def is_shim_active() -> bool:
 __all__ = [
     "IU_PER_MM",
     "MM_PER_IU",
+    "ERROR_INSIDE",
     "FromMM",
     "ToMM",
     "IsCopperLayer",
