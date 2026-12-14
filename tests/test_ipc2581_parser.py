@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import math
+import os
 import shutil
 import subprocess
 import sys
@@ -354,10 +355,13 @@ def test_stackup_inch_override_mirror_pad_and_userspecial_composite():
 def test_real_kicad_cli_export_an4867_and_esp32(tmp_path: Path):
     """Export real KiCad PCBs via kicad-cli (when available) and validate parsed parity."""
     kicad_cli = shutil.which("kicad-cli")
-    an4867 = Path("/home/prolokant/Work/AN4867_L9960_ThermalTest/AN4867_L9960.kicad_pcb")
-    esp32 = Path("/home/prolokant/Work/ESP32_RGB/ESP32_RGB.kicad_pcb")
-    if not kicad_cli or not an4867.exists():
-        pytest.skip("kicad-cli or sample KiCad board not available")
+    boards_dir = os.environ.get("FABTHERMSIM_REAL_BOARDS_DIR")
+    if not kicad_cli or not boards_dir:
+        pytest.skip("Set FABTHERMSIM_REAL_BOARDS_DIR and install kicad-cli to run real KiCad board parity tests")
+    an4867 = Path(boards_dir) / "AN4867_L9960_ThermalTest" / "AN4867_L9960.kicad_pcb"
+    esp32 = Path(boards_dir) / "ESP32_RGB" / "ESP32_RGB.kicad_pcb"
+    if not an4867.exists():
+        pytest.skip(f"Sample KiCad board not found at {an4867}")
 
     out_xml = tmp_path / "an4867.xml"
     out_zip = tmp_path / "an4867.zip"

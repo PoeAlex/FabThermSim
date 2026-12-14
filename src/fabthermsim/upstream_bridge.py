@@ -67,9 +67,9 @@ _HEATSINK_SIDE_PATCHED = False
 _LOADER_REGISTERED = False
 
 # Weak-ref registry of Z-flipped thermal operators/matrices:
-# id(op) -> (weakref.ref(op), (layer_count, rows, cols, H_bool_or_None, pad_cap_cell))
+# id(op) -> (weakref.ref(op), (layer_count, rows, cols, H_map_or_None, pad_cap_cell, cap_already_flipped))
 _FLIPPED_OPERATORS: Dict[
-    int, Tuple[weakref.ref, Tuple[int, int, int, Optional[np.ndarray], float]]
+    int, Tuple[weakref.ref, Tuple[int, int, int, Optional[np.ndarray], float, bool]]
 ] = {}
 _FLIPPED_OPERATORS_LOCK = threading.Lock()
 _HEATSINK_SIDE_TLS = threading.local()
@@ -93,7 +93,7 @@ def normalize_heatsink_side(value: Any = None) -> str:
 
 def _mark_flipped_operator(
     op: Any,
-    meta: Tuple[int, int, int, Optional[np.ndarray], float],
+    meta: Tuple[int, int, int, Optional[np.ndarray], float, bool],
 ) -> None:
     """Register ``op`` as Z-flipped (layer index 0 <-> L-1) for thermal solves."""
     if op is None:
@@ -112,7 +112,7 @@ def _mark_flipped_operator(
 
 def _get_flipped_operator_meta(
     op: Any,
-) -> Optional[Tuple[int, int, int, Optional[np.ndarray], float]]:
+) -> Optional[Tuple[int, int, int, Optional[np.ndarray], float, bool]]:
     """Return Z-flip metadata for ``op`` if built with ``heatsink_side='top'``."""
     if op is None:
         return None
@@ -446,8 +446,11 @@ def _patch_geometry_mapper_in_memory() -> None:
                 setattr(loaded, "build_geometry_state", wrapper_fn)
 
 
-def _swap_convection_settings(settings: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    """Return a shallow copy of ``settings`` with ``h_conv`` and ``h_conv_bottom`` swapped."""
+def _swap_convection_settings(
+    settings: Optional[Dict[str, Any]],
+    layer_count: int = 1,
+) -> Dict[str, Any]:
+    """Return a shallow copy of ``settings`` with ``h_conv``/``h_conv_bottom`` swapped and ``_barrels`` Z-flipped."""
     out = dict(settings or {})
     raw_top = out.get("h_conv", 10.0)
     h_top = max(0.0, float(10.0 if raw_top is None else raw_top))
@@ -455,7 +458,41 @@ def _swap_convection_settings(settings: Optional[Dict[str, Any]]) -> Dict[str, A
     h_bot = h_top if raw_bot is None else max(0.0, float(raw_bot))
     out["h_conv"] = h_bot
     out["h_conv_bottom"] = h_top
+    # Prevent nested builder calls (e.g. inside build_indexed_operator / build_compressed_system)
+    # from Z-flipping a second time.
+    out["heatsink_side"] = "bottom"
+    if layer_count > 1 and out.get("_barrels") is not None:
+        out["_barrels"] = _flip_z_barrels(out["_barrels"], layer_count)
     return out
+
+
+def _flip_z_indices(
+    indices: Any,
+    layer_count: int,
+    rows: int,
+    cols: int,
+) -> np.ndarray:
+    """Mirror flat 3D node indices ``layer * (rows * cols) + pos_2d`` across Z."""
+    idx_arr = np.asarray(indices, dtype=np.int64)
+    if layer_count <= 1 or rows <= 0 or cols <= 0 or idx_arr.size == 0:
+        return np.array(idx_arr, dtype=np.int64, copy=True)
+    rc = rows * cols
+    layer_idx = idx_arr // rc
+    pos_2d = idx_arr % rc
+    return np.ascontiguousarray((layer_count - 1 - layer_idx) * rc + pos_2d, dtype=np.int64)
+
+
+def _flip_z_barrels(barrels: Any, layer_count: int) -> Any:
+    """Mirror ``_barrels`` ``[pixel, z0, z1, cu_area, hole_area]`` layer spans across Z."""
+    if barrels is None or layer_count <= 1:
+        return barrels
+    arr = np.array(barrels, dtype=np.float64, copy=True)
+    if arr.ndim == 2 and arr.shape[0] > 0 and arr.shape[1] >= 3:
+        z0 = arr[:, 1].copy()
+        z1 = arr[:, 2].copy()
+        arr[:, 1] = (layer_count - 1) - z1
+        arr[:, 2] = (layer_count - 1) - z0
+    return arr
 
 
 def _flip_z_1d(vec: Any, layer_count: int, rows: int, cols: int) -> np.ndarray:
@@ -475,16 +512,9 @@ def _flip_z_power(power: Any, layer_count: int, rows: int, cols: int) -> Any:
     if isinstance(power, np.ndarray):
         return _flip_z_1d(power, layer_count, rows, cols)
     if hasattr(power, "indices") and hasattr(power, "values") and hasattr(power, "size"):
-        indices = np.asarray(power.indices, dtype=np.int64)
-        rc = rows * cols
-        if rc > 0 and indices.size:
-            layer_idx = indices // rc
-            pos_2d = indices % rc
-            flipped_indices = (layer_count - 1 - layer_idx) * rc + pos_2d
-        else:
-            flipped_indices = indices
+        flipped_indices = _flip_z_indices(power.indices, layer_count, rows, cols)
         return type(power)(
-            indices=np.ascontiguousarray(flipped_indices, dtype=np.int64),
+            indices=flipped_indices,
             values=np.array(power.values, dtype=np.float64, copy=True),
             size=int(power.size),
         )
@@ -520,16 +550,18 @@ def _flip_z_capacity(
     layer_count: int,
     rows: int,
     cols: int,
-    H_bool: Optional[np.ndarray],
+    H_map: Optional[np.ndarray],
     pad_cap_cell: float,
 ) -> Any:
     """Reverse layer order of dense heat capacity ``C``, relocating thermal-pad capacity."""
     if C is None or layer_count <= 1:
         return C
     arr = np.array(C, dtype=np.float64, copy=True).reshape((layer_count, rows, cols))
-    if pad_cap_cell > 0.0 and H_bool is not None:
-        arr[-1, H_bool] -= pad_cap_cell
-        arr[0, H_bool] += pad_cap_cell
+    if pad_cap_cell > 0.0 and H_map is not None:
+        h_arr = np.asarray(H_map, dtype=np.float64)
+        delta = pad_cap_cell * h_arr
+        arr[-1] -= delta
+        arr[0] += delta
     return np.ascontiguousarray(arr[::-1], dtype=np.float64).reshape(-1)
 
 
@@ -542,29 +574,106 @@ def _flip_z_pad_contributions(
     """Return Z-mirrored copies of ``SparsePadContribution`` entries."""
     if layer_count <= 1:
         return list(pad_contributions)
-    rc = rows * cols
     flipped: List[Any] = []
     for contrib in pad_contributions:
-        indices = np.asarray(contrib.indices, dtype=np.int64)
-        if rc > 0 and indices.size:
-            layer_idx = indices // rc
-            pos_2d = indices % rc
-            flipped_indices = (layer_count - 1 - layer_idx) * rc + pos_2d
-        else:
-            flipped_indices = indices
+        flipped_indices = _flip_z_indices(contrib.indices, layer_count, rows, cols)
         flipped.append(type(contrib)(indices=flipped_indices, weights=contrib.weights))
     return flipped
 
 
+def _flip_z_junction_couplings(
+    junction_couplings: Sequence[Any],
+    layer_count: int,
+    rows: int,
+    cols: int,
+) -> List[Any]:
+    """Return Z-mirrored copies of ``JunctionCoupling`` entries."""
+    if layer_count <= 1:
+        return list(junction_couplings)
+    flipped: List[Any] = []
+    for jc in junction_couplings:
+        flipped_indices = _flip_z_indices(jc.indices, layer_count, rows, cols)
+        flipped.append(
+            type(jc)(
+                indices=flipped_indices,
+                weights=jc.weights,
+                rth_jc_k_w=jc.rth_jc_k_w,
+                name=getattr(jc, "name", ""),
+            )
+        )
+    return flipped
+
+
+def _flip_z_pad_probes(
+    pad_probes: Sequence[Any],
+    layer_count: int,
+    rows: int,
+    cols: int,
+) -> List[Any]:
+    """Return Z-mirrored copies of ``pad_probes`` entries."""
+    if layer_count <= 1:
+        return list(pad_probes)
+    flipped: List[Any] = []
+    for probe in pad_probes:
+        if not isinstance(probe, (list, tuple)) or len(probe) < 2:
+            flipped.append(probe)
+            continue
+        p_obj = probe[1]
+        if hasattr(p_obj, "indices"):
+            new_obj = _flip_z_pad_contributions([p_obj], layer_count, rows, cols)[0]
+        else:
+            new_obj = _flip_z_indices(p_obj, layer_count, rows, cols)
+        new_probe = (probe[0], new_obj, *probe[2:])
+        flipped.append(list(new_probe) if isinstance(probe, list) else new_probe)
+    return flipped
+
+
+class _FlippedThermalFeedback:
+    """Proxy for ``ThermalFeedback`` that un-flips temperature before DC re-solve."""
+
+    def __init__(self, orig_feedback: Any, layer_count: int, rows: int, cols: int) -> None:
+        object.__setattr__(self, "_orig", orig_feedback)
+        object.__setattr__(self, "_layer_count", int(layer_count))
+        object.__setattr__(self, "_rows", int(rows))
+        object.__setattr__(self, "_cols", int(cols))
+
+    def update(self, temperature: np.ndarray) -> np.ndarray:
+        orig = object.__getattribute__(self, "_orig")
+        lc = object.__getattribute__(self, "_layer_count")
+        rows = object.__getattribute__(self, "_rows")
+        cols = object.__getattribute__(self, "_cols")
+        t_arr = np.asarray(temperature, dtype=np.float64)
+        t_unflipped = _flip_z_1d(t_arr, lc, rows, cols)
+        if t_arr.ndim == 3:
+            t_unflipped = t_unflipped.reshape((lc, rows, cols))
+        delta_q = orig.update(t_unflipped)
+        return _flip_z_1d(delta_q, lc, rows, cols)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(object.__getattribute__(self, "_orig"), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        setattr(object.__getattribute__(self, "_orig"), name, value)
+
+
 def _unflip_solver_result(res: Any) -> Any:
-    """Restore ``SolverResult.T`` and ``snapshot_stats`` back to normal Top->Bottom order."""
+    """Restore ``SolverResult.T``, ``T_peak``, and ``snapshot_stats`` back to normal Top->Bottom order."""
     if res is None:
         return None
     T_arr = getattr(res, "T", None)
+    t_shape: Optional[Tuple[int, ...]] = None
     if T_arr is not None:
         t_np = np.asarray(T_arr)
+        t_shape = t_np.shape
         if t_np.ndim == 3 and t_np.shape[0] > 1:
             res.T = np.ascontiguousarray(t_np[::-1])
+    T_peak = getattr(res, "T_peak", None)
+    if T_peak is not None:
+        tp_np = np.asarray(T_peak)
+        if tp_np.ndim == 3 and tp_np.shape[0] > 1:
+            res.T_peak = np.ascontiguousarray(tp_np[::-1])
+        elif tp_np.ndim == 1 and t_shape is not None and len(t_shape) == 3 and t_shape[0] > 1 and tp_np.size == int(np.prod(t_shape)):
+            res.T_peak = np.ascontiguousarray(tp_np.reshape(t_shape)[::-1]).reshape(-1)
     snap_stats = getattr(res, "snapshot_stats", None)
     if isinstance(snap_stats, list):
         for entry in snap_stats:
@@ -619,7 +728,7 @@ def _propagate_symbol(
 
 def _sync_thermal_solver_exports(
     ts_mod: ModuleType,
-    mod_names: Sequence[str] = ("headless_api", "thermal_plugin"),
+    mod_names: Sequence[str] = ("headless_api", "thermal_plugin", "indexed_grid"),
 ) -> None:
     """Propagate wrapped ``thermal_solver`` symbols to unpatched loaded modules."""
     exports = getattr(ts_mod, "_fabthermsim_wrapped_exports", None)
@@ -686,12 +795,14 @@ def _patch_thermal_solver_in_memory() -> None:
                 if gap_m is not None:
                     bound.arguments["gap_m"] = list(gap_m)[::-1]
 
-            bound.arguments["settings"] = _swap_convection_settings(settings)
+            bound.arguments["settings"] = _swap_convection_settings(settings, layer_count=layer_count)
 
             res = orig_fn(*bound.args, **bound.kwargs)
+            if res is None:
+                return None
             op = res if is_compact else res[0]
             if is_compact:
-                _mark_flipped_operator(op, (layer_count, rows, cols, None, 0.0))
+                _mark_flipped_operator(op, (layer_count, rows, cols, None, 0.0, True))
             else:
                 dx = float(bound.arguments["dx"])
                 dy = float(bound.arguments["dy"])
@@ -702,16 +813,56 @@ def _patch_thermal_solver_in_memory() -> None:
                     else 0.0
                 )
                 pad_cap_cell = (pad_cap_areal * dx * dy) if (use_hs and pad_cap_areal > 0.0) else 0.0
-                h_bool = (
-                    np.asarray(h_map, dtype=bool)
+                h_arr = (
+                    np.asarray(h_map, dtype=np.float64)
                     if (pad_cap_cell > 0.0 and h_map is not None and np.any(h_map))
                     else None
                 )
-                _mark_flipped_operator(op, (layer_count, rows, cols, h_bool, pad_cap_cell))
+                _mark_flipped_operator(op, (layer_count, rows, cols, h_arr, pad_cap_cell, False))
             return res
 
         _wrapped_builder._fabthermsim_side_wrapper = True  # type: ignore[attr-defined]
         return _wrapped_builder
+
+    def _wrap_compressed_system(orig_fn: Any) -> Any:
+        orig_sig = inspect.signature(orig_fn)
+
+        @functools.wraps(orig_fn)
+        def _wrapped_compressed_system(*args: Any, **kwargs: Any) -> Any:
+            bound = orig_sig.bind(*args, **kwargs)
+            bound.apply_defaults()
+            settings = bound.arguments.get("settings")
+            side = normalize_heatsink_side(
+                settings.get("heatsink_side") if isinstance(settings, dict) else None
+            )
+            if side != "top":
+                return orig_fn(*args, **kwargs)
+
+            layer_count = int(bound.arguments["layer_count"])
+            rows = int(bound.arguments["rows"])
+            cols = int(bound.arguments["cols"])
+            copper_mask = np.asarray(bound.arguments["copper_mask"])
+            t_cu = np.asarray(bound.arguments["t_cu"])
+            t_fr4_eff = np.asarray(bound.arguments["t_fr4_eff"])
+            v_map = np.asarray(bound.arguments["V_map"])
+            gap_m = bound.arguments["gap_m"]
+
+            if layer_count > 1:
+                bound.arguments["copper_mask"] = np.ascontiguousarray(copper_mask[::-1])
+                bound.arguments["t_cu"] = np.ascontiguousarray(t_cu[::-1])
+                bound.arguments["t_fr4_eff"] = np.ascontiguousarray(t_fr4_eff[::-1])
+                if v_map.ndim == 3:
+                    bound.arguments["V_map"] = np.ascontiguousarray(v_map[::-1])
+                if gap_m is not None:
+                    bound.arguments["gap_m"] = list(gap_m)[::-1]
+
+            bound.arguments["settings"] = _swap_convection_settings(settings, layer_count=layer_count)
+            cap, op, rhs, losses = orig_fn(*bound.args, **bound.kwargs)
+            _mark_flipped_operator(op, (layer_count, rows, cols, None, 0.0, True))
+            return cap, op, rhs, losses
+
+        _wrapped_compressed_system._fabthermsim_side_wrapper = True  # type: ignore[attr-defined]
+        return _wrapped_compressed_system
 
     orig_build_compact = getattr(ts_mod, "build_compact_structured_operator", None)
     if orig_build_compact is not None:
@@ -759,7 +910,41 @@ def _patch_thermal_solver_in_memory() -> None:
         w_stiffness,
     )
 
-    # 2. Thermal solvers (matrix-free and sparse)
+    # 2. Indexed grid builders (v0.6.2+)
+    try:
+        ig_mod = importlib.import_module(f"{_UPSTREAM_PKG}.indexed_grid")
+    except ImportError:
+        ig_mod = None
+    if ig_mod is not None:
+        orig_build_indexed = getattr(ig_mod, "build_indexed_operator", None)
+        if orig_build_indexed is not None:
+            w_indexed = _wrap_builder(orig_build_indexed, is_compact=True)
+            ig_mod.build_indexed_operator = w_indexed
+            wrapped_exports.append(
+                ("build_indexed_operator", orig_build_indexed, w_indexed, None)
+            )
+            _propagate_symbol(
+                ("headless_api", "thermal_plugin"),
+                "build_indexed_operator",
+                orig_build_indexed,
+                w_indexed,
+            )
+
+        orig_build_compressed = getattr(ig_mod, "build_compressed_system", None)
+        if orig_build_compressed is not None:
+            w_compressed = _wrap_compressed_system(orig_build_compressed)
+            ig_mod.build_compressed_system = w_compressed
+            wrapped_exports.append(
+                ("build_compressed_system", orig_build_compressed, w_compressed, None)
+            )
+            _propagate_symbol(
+                ("headless_api", "thermal_plugin"),
+                "build_compressed_system",
+                orig_build_compressed,
+                w_compressed,
+            )
+
+    # 3. Thermal solvers (matrix-free and sparse)
     def _wrap_solver(orig_fn: Any, *, op_param: str, has_capacity: bool, has_q_func: bool, has_snapshot: bool) -> Any:
         orig_sig = inspect.signature(orig_fn)
 
@@ -772,10 +957,15 @@ def _patch_thermal_solver_in_memory() -> None:
             if meta is None or depth > 0:
                 return orig_fn(*args, **kwargs)
 
-            layer_count, rows, cols, h_bool, pad_cap_cell = meta
-            if has_capacity and "C" in bound.arguments and bound.arguments["C"] is not None:
+            layer_count, rows, cols, h_map_meta, pad_cap_cell, cap_already_flipped = meta
+            if (
+                has_capacity
+                and not cap_already_flipped
+                and "C" in bound.arguments
+                and bound.arguments["C"] is not None
+            ):
                 bound.arguments["C"] = _flip_z_capacity(
-                    bound.arguments["C"], layer_count, rows, cols, h_bool, pad_cap_cell
+                    bound.arguments["C"], layer_count, rows, cols, h_map_meta, pad_cap_cell
                 )
             if "Q" in bound.arguments and bound.arguments["Q"] is not None:
                 bound.arguments["Q"] = _flip_z_power(
@@ -784,6 +974,14 @@ def _patch_thermal_solver_in_memory() -> None:
             if has_q_func and "Q_func" in bound.arguments and bound.arguments["Q_func"] is not None:
                 bound.arguments["Q_func"] = _flip_z_q_func(
                     bound.arguments["Q_func"], layer_count, rows, cols
+                )
+            if "junction_couplings" in bound.arguments and bound.arguments["junction_couplings"]:
+                bound.arguments["junction_couplings"] = _flip_z_junction_couplings(
+                    bound.arguments["junction_couplings"], layer_count, rows, cols
+                )
+            if "pad_probes" in bound.arguments and bound.arguments["pad_probes"]:
+                bound.arguments["pad_probes"] = _flip_z_pad_probes(
+                    bound.arguments["pad_probes"], layer_count, rows, cols
                 )
             if has_snapshot and "snapshot_callback" in bound.arguments:
                 orig_snap_cb = bound.arguments["snapshot_callback"]
@@ -796,11 +994,32 @@ def _patch_thermal_solver_in_memory() -> None:
 
                     bound.arguments["snapshot_callback"] = _unflipped_snap_cb
 
+            config_obj = bound.arguments.get("config")
+            saved_junctions: List[Tuple[Any, Any]] = []
+            saved_feedback: Any = None
+            has_saved_feedback = False
+            if config_obj is not None and layer_count > 1:
+                junctions_list = getattr(config_obj, "junctions", None)
+                if junctions_list:
+                    for j_item in junctions_list:
+                        if hasattr(j_item, "idx"):
+                            saved_junctions.append((j_item, j_item.idx))
+                            j_item.idx = _flip_z_indices(j_item.idx, layer_count, rows, cols)
+                fb_obj = getattr(config_obj, "feedback", None)
+                if fb_obj is not None:
+                    saved_feedback = fb_obj
+                    has_saved_feedback = True
+                    config_obj.feedback = _FlippedThermalFeedback(fb_obj, layer_count, rows, cols)
+
             _set_solve_depth(depth + 1)
             try:
                 res = orig_fn(*bound.args, **bound.kwargs)
             finally:
                 _set_solve_depth(depth)
+                for j_item, orig_idx in saved_junctions:
+                    j_item.idx = orig_idx
+                if has_saved_feedback:
+                    config_obj.feedback = saved_feedback
             return _unflip_solver_result(res)
 
         _wrapped_solver._fabthermsim_side_wrapper = True  # type: ignore[attr-defined]

@@ -1,0 +1,277 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<IPC-2581 xmlns="http://webstds.ipc.org/2581" revision="C">
+  <Content roleRef="Owner">
+    <FunctionMode mode="ASSEMBLY"/>
+    <StepRef name="DEMO_4L_POWER_STAGE"/>
+    <DictionaryLineDesc units="MILLIMETER">
+      <EntryLineDesc id="TRACE_1_5">
+        <LineDesc lineWidth="1.50" lineEnd="ROUND"/>
+      </EntryLineDesc>
+      <EntryLineDesc id="TRACE_0_6">
+        <LineDesc lineWidth="0.60" lineEnd="ROUND"/>
+      </EntryLineDesc>
+    </DictionaryLineDesc>
+    <DictionaryFillDesc units="MILLIMETER">
+      <EntryFillDesc id="FILL_SOLID">
+        <FillDesc fillProperty="FILL"/>
+      </EntryFillDesc>
+    </DictionaryFillDesc>
+    <DictionaryStandard units="MILLIMETER">
+      <EntryStandard id="PAD_U1_EP">
+        <RectCenter width="5.0" height="5.0"/>
+      </EntryStandard>
+      <EntryStandard id="PAD_U1_PIN">
+        <RectCenter width="1.6" height="1.2"/>
+      </EntryStandard>
+      <EntryStandard id="PAD_R1">
+        <RectCenter width="1.8" height="2.4"/>
+      </EntryStandard>
+      <EntryStandard id="PAD_J1">
+        <Circle diameter="2.6"/>
+      </EntryStandard>
+      <EntryStandard id="VIA_TH_PAD">
+        <Circle diameter="0.7"/>
+      </EntryStandard>
+    </DictionaryStandard>
+    <DictionaryUser units="MILLIMETER">
+      <EntryUser id="ECO1_TIM">
+        <UserSpecial>
+          <RectCenter width="16.0" height="14.0"/>
+        </UserSpecial>
+      </EntryUser>
+    </DictionaryUser>
+  </Content>
+  <Bom name="DEMO_BOM">
+    <BomHeader revision="1.0" assembly="DEMO_4L_POWER_STAGE"/>
+    <BomItem OEMDesignNumberRef="PWR_STAGE_IC" quantity="1" category="ELECTRICAL">
+      <RefDes name="U1" packageRef="QFN_PWR" layerRef="F.Cu" populate="true"/>
+      <Characteristics category="ELECTRICAL">
+        <Textual definitionSource="DEMO" textualCharacteristicName="Value" textualCharacteristicValue="DRV_PWR"/>
+      </Characteristics>
+    </BomItem>
+    <BomItem OEMDesignNumberRef="SHUNT_R" quantity="1" category="ELECTRICAL">
+      <RefDes name="R1" packageRef="R_2512" layerRef="F.Cu" populate="true"/>
+      <Characteristics category="ELECTRICAL">
+        <Textual definitionSource="DEMO" textualCharacteristicName="Value" textualCharacteristicValue="5mR"/>
+      </Characteristics>
+    </BomItem>
+    <BomItem OEMDesignNumberRef="TERM_2P" quantity="1" category="ELECTRICAL">
+      <RefDes name="J1" packageRef="HDR_2P" layerRef="F.Cu" populate="true"/>
+      <Characteristics category="ELECTRICAL">
+        <Textual definitionSource="DEMO" textualCharacteristicName="Value" textualCharacteristicValue="PWR_IN"/>
+      </Characteristics>
+    </BomItem>
+  </Bom>
+  <Ecad name="DemoDesign">
+    <CadHeader units="MILLIMETER"/>
+    <CadData>
+      <Layer name="F.Cu" layerFunction="CONDUCTOR" polarity="POSITIVE" side="TOP"/>
+      <Layer name="DIEL_1" layerFunction="DIELPREG" polarity="POSITIVE" side="INTERNAL"/>
+      <Layer name="In1.Cu" layerFunction="CONDUCTOR" polarity="POSITIVE" side="INTERNAL"/>
+      <Layer name="DIEL_2" layerFunction="DIELCORE" polarity="POSITIVE" side="INTERNAL"/>
+      <Layer name="In2.Cu" layerFunction="CONDUCTOR" polarity="POSITIVE" side="INTERNAL"/>
+      <Layer name="DIEL_3" layerFunction="DIELPREG" polarity="POSITIVE" side="INTERNAL"/>
+      <Layer name="B.Cu" layerFunction="CONDUCTOR" polarity="POSITIVE" side="BOTTOM"/>
+      <Layer name="User.Eco1" layerFunction="DOCUMENT" polarity="POSITIVE" side="NONE"/>
+      <Layer name="DRILL_THRU" layerFunction="DRILL" polarity="POSITIVE" side="ALL">
+        <Span fromLayer="F.Cu" toLayer="B.Cu"/>
+      </Layer>
+      <Stackup name="Demo4LStackup" overallThickness="1.600" whereMeasured="COPPER">
+        <StackupGroup name="CoreGroup" thickness="1.600">
+          <StackupLayer layerOrGroupRef="F.Cu" thickness="0.070" sequence="1"/>
+          <StackupLayer layerOrGroupRef="DIEL_1" thickness="0.200" sequence="2"/>
+          <StackupLayer layerOrGroupRef="In1.Cu" thickness="0.035" sequence="3"/>
+          <StackupLayer layerOrGroupRef="DIEL_2" thickness="0.990" sequence="4"/>
+          <StackupLayer layerOrGroupRef="In2.Cu" thickness="0.035" sequence="5"/>
+          <StackupLayer layerOrGroupRef="DIEL_3" thickness="0.200" sequence="6"/>
+          <StackupLayer layerOrGroupRef="B.Cu" thickness="0.070" sequence="7"/>
+        </StackupGroup>
+      </Stackup>
+      <Step name="DEMO_4L_POWER_STAGE" type="BOARD">
+        <Datum x="0.0" y="0.0"/>
+        <Profile>
+          <Contour>
+            <Polygon>
+              <PolyBegin x="0.0" y="0.0"/>
+              <PolyStepSegment x="40.0" y="0.0"/>
+              <PolyStepSegment x="40.0" y="30.0"/>
+              <PolyStepSegment x="0.0" y="30.0"/>
+            </Polygon>
+          </Contour>
+        </Profile>
+        <PadStackDef name="PS_J1">
+          <PadstackHoleDef name="H_J1" diameter="1.3" platingStatus="PLATED" x="0.0" y="0.0"/>
+          <PadstackPadDef layerRef="F.Cu" padUse="REGULAR">
+            <Location x="0.0" y="0.0"/>
+            <StandardPrimitiveRef id="PAD_J1"/>
+          </PadstackPadDef>
+          <PadstackPadDef layerRef="B.Cu" padUse="REGULAR">
+            <Location x="0.0" y="0.0"/>
+            <StandardPrimitiveRef id="PAD_J1"/>
+          </PadstackPadDef>
+        </PadStackDef>
+        <PadStackDef name="PS_VIA_TH">
+          <PadstackHoleDef name="H_VIA" diameter="0.35" platingStatus="VIA" x="0.0" y="0.0"/>
+          <PadstackPadDef layerRef="F.Cu" padUse="VIA">
+            <Location x="0.0" y="0.0"/>
+            <StandardPrimitiveRef id="VIA_TH_PAD"/>
+          </PadstackPadDef>
+          <PadstackPadDef layerRef="In1.Cu" padUse="VIA">
+            <Location x="0.0" y="0.0"/>
+            <StandardPrimitiveRef id="VIA_TH_PAD"/>
+          </PadstackPadDef>
+          <PadstackPadDef layerRef="In2.Cu" padUse="VIA">
+            <Location x="0.0" y="0.0"/>
+            <StandardPrimitiveRef id="VIA_TH_PAD"/>
+          </PadstackPadDef>
+          <PadstackPadDef layerRef="B.Cu" padUse="VIA">
+            <Location x="0.0" y="0.0"/>
+            <StandardPrimitiveRef id="VIA_TH_PAD"/>
+          </PadstackPadDef>
+        </PadStackDef>
+        <Component refDes="U1" packageRef="QFN_PWR" layerRef="F.Cu" mountType="SMT">
+          <Location x="22.0" y="15.0"/>
+        </Component>
+        <Component refDes="R1" packageRef="R_2512" layerRef="F.Cu" mountType="SMT">
+          <Location x="12.5" y="15.0"/>
+        </Component>
+        <Component refDes="J1" packageRef="HDR_2P" layerRef="F.Cu" mountType="THMT">
+          <Location x="5.0" y="15.0"/>
+        </Component>
+        <LogicalNet name="VIN">
+          <PinRef componentRef="J1" pin="1"/>
+          <PinRef componentRef="R1" pin="1"/>
+          <PinRef componentRef="R1" pin="2"/>
+          <PinRef componentRef="U1" pin="2"/>
+        </LogicalNet>
+        <LogicalNet name="GND">
+          <PinRef componentRef="J1" pin="2"/>
+          <PinRef componentRef="U1" pin="1"/>
+        </LogicalNet>
+        <LogicalNet name="VOUT">
+          <PinRef componentRef="U1" pin="3"/>
+        </LogicalNet>
+        <LayerFeature layerRef="F.Cu">
+          <Set net="GND" polarity="POSITIVE" padUsage="TOEPRINT">
+            <Pad>
+              <Location x="22.0" y="15.0"/>
+              <StandardPrimitiveRef id="PAD_U1_EP"/>
+              <PinRef componentRef="U1" pin="1"/>
+            </Pad>
+            <Pad padstackDefRef="PS_J1">
+              <Location x="5.0" y="21.0"/>
+              <StandardPrimitiveRef id="PAD_J1"/>
+              <PinRef componentRef="J1" pin="2"/>
+            </Pad>
+            <Features>
+              <Contour>
+                <Polygon>
+                  <PolyBegin x="18.0" y="11.0"/>
+                  <PolyStepSegment x="26.0" y="11.0"/>
+                  <PolyStepSegment x="26.0" y="19.0"/>
+                  <PolyStepSegment x="18.0" y="19.0"/>
+                </Polygon>
+              </Contour>
+            </Features>
+          </Set>
+          <Set net="VIN" polarity="POSITIVE" padUsage="TOEPRINT">
+            <Pad padstackDefRef="PS_J1">
+              <Location x="5.0" y="15.0"/>
+              <StandardPrimitiveRef id="PAD_J1"/>
+              <PinRef componentRef="J1" pin="1"/>
+            </Pad>
+            <Pad>
+              <Location x="10.0" y="15.0"/>
+              <StandardPrimitiveRef id="PAD_R1"/>
+              <PinRef componentRef="R1" pin="1"/>
+            </Pad>
+            <Pad>
+              <Location x="15.0" y="15.0"/>
+              <StandardPrimitiveRef id="PAD_R1"/>
+              <PinRef componentRef="R1" pin="2"/>
+            </Pad>
+            <Pad>
+              <Location x="18.5" y="15.0"/>
+              <StandardPrimitiveRef id="PAD_U1_PIN"/>
+              <PinRef componentRef="U1" pin="2"/>
+            </Pad>
+            <Features>
+              <Line startX="5.0" startY="15.0" endX="10.0" endY="15.0">
+                <LineDescRef id="TRACE_1_5"/>
+              </Line>
+              <Line startX="10.0" startY="15.0" endX="15.0" endY="15.0">
+                <LineDescRef id="TRACE_1_5"/>
+              </Line>
+              <Line startX="15.0" startY="15.0" endX="18.5" endY="15.0">
+                <LineDescRef id="TRACE_1_5"/>
+              </Line>
+            </Features>
+          </Set>
+          <Set net="VOUT" polarity="POSITIVE" padUsage="TOEPRINT">
+            <Pad>
+              <Location x="26.5" y="15.0"/>
+              <StandardPrimitiveRef id="PAD_U1_PIN"/>
+              <PinRef componentRef="U1" pin="3"/>
+            </Pad>
+            <Features>
+              <Line startX="26.5" startY="15.0" endX="35.0" endY="15.0">
+                <LineDescRef id="TRACE_1_5"/>
+              </Line>
+            </Features>
+          </Set>
+        </LayerFeature>
+        <LayerFeature layerRef="In1.Cu">
+          <Set net="GND" polarity="POSITIVE">
+            <Features>
+              <Contour>
+                <Polygon>
+                  <PolyBegin x="2.0" y="2.0"/>
+                  <PolyStepSegment x="38.0" y="2.0"/>
+                  <PolyStepSegment x="38.0" y="28.0"/>
+                  <PolyStepSegment x="2.0" y="28.0"/>
+                </Polygon>
+              </Contour>
+            </Features>
+          </Set>
+        </LayerFeature>
+        <LayerFeature layerRef="B.Cu">
+          <Set net="GND" polarity="POSITIVE">
+            <Features>
+              <Contour>
+                <Polygon>
+                  <PolyBegin x="10.0" y="6.0"/>
+                  <PolyStepSegment x="34.0" y="6.0"/>
+                  <PolyStepSegment x="34.0" y="24.0"/>
+                  <PolyStepSegment x="10.0" y="24.0"/>
+                </Polygon>
+              </Contour>
+            </Features>
+          </Set>
+        </LayerFeature>
+        <LayerFeature layerRef="User.Eco1">
+          <Set>
+            <Features>
+              <UserSpecial>
+                <Location x="22.0" y="15.0"/>
+                <RectCenter width="16.0" height="14.0"/>
+              </UserSpecial>
+            </Features>
+          </Set>
+        </LayerFeature>
+        <LayerFeature layerRef="DRILL_THRU">
+          <Set net="GND" geometryUsage="VIA">
+            <Hole name="TV1" diameter="0.35" platingStatus="VIA" x="20.5" y="13.5"/>
+            <Hole name="TV2" diameter="0.35" platingStatus="VIA" x="22.0" y="13.5"/>
+            <Hole name="TV3" diameter="0.35" platingStatus="VIA" x="23.5" y="13.5"/>
+            <Hole name="TV4" diameter="0.35" platingStatus="VIA" x="20.5" y="15.0"/>
+            <Hole name="TV5" diameter="0.35" platingStatus="VIA" x="22.0" y="15.0"/>
+            <Hole name="TV6" diameter="0.35" platingStatus="VIA" x="23.5" y="15.0"/>
+            <Hole name="TV7" diameter="0.35" platingStatus="VIA" x="20.5" y="16.5"/>
+            <Hole name="TV8" diameter="0.35" platingStatus="VIA" x="22.0" y="16.5"/>
+            <Hole name="TV9" diameter="0.35" platingStatus="VIA" x="23.5" y="16.5"/>
+          </Set>
+        </LayerFeature>
+      </Step>
+    </CadData>
+  </Ecad>
+</IPC-2581>

@@ -1768,10 +1768,44 @@ class IPC2581Board:
         """Return overall board bounding box (``EDA_RECT`` in Y-down nm)."""
         return self._bbox
 
+    def GetBoardEdgesBoundingBox(self) -> Any:
+        """Return board edge bounding box (``EDA_RECT`` in Y-down nm)."""
+        return self._bbox
+
     def ComputeBoundingBox(self, aBoardOnly: bool = True) -> Any:
         """Compute and return board bounding box."""
         _ = aBoardOnly
         return self._bbox
+
+    def GetBoardPolygonOutlines(
+        self,
+        aOutlines: Any,
+        aAllowUseArcsInPolygons: bool = False,
+        aErrorMessage: Any = None,
+        aIgnoreErrors: bool = False,
+        aAllowHoleInOutline: bool = True,
+    ) -> bool:
+        """Populate ``aOutlines`` (``SHAPE_POLY_SET``) with the IPC-2581 board outline and cutouts."""
+        _ = aAllowUseArcsInPolygons, aErrorMessage, aIgnoreErrors
+        outline = getattr(self.document, "board_outline", None)
+        if outline is None or len(outline.points) < 3 or aOutlines is None:
+            return False
+
+        pcb = _active_pcbnew()
+        outer_chain = pcb.SHAPE_LINE_CHAIN()
+        for pt in outline.points:
+            outer_chain.Append(_x_iu(pt.x_mm), _y_iu(pt.y_mm))
+        outline_idx = int(aOutlines.AddOutline(outer_chain))
+
+        if aAllowHoleInOutline and getattr(outline, "cutouts", None):
+            for hole in outline.cutouts:
+                if len(hole) < 3:
+                    continue
+                hole_chain = pcb.SHAPE_LINE_CHAIN()
+                for pt in hole:
+                    hole_chain.Append(_x_iu(pt.x_mm), _y_iu(pt.y_mm))
+                aOutlines.AddHole(hole_chain, outline_idx)
+        return True
 
     def GetEnabledLayers(self) -> Any:
         """Return ``LSET`` of enabled board layers."""

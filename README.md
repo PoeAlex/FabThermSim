@@ -1,49 +1,46 @@
 # FabThermSim
 
-**Standalone IPC-2581 PCB Thermal & DC-Current Simulator** powered by [`KiCad_Thermal_Sim`](https://github.com/PoeAlex/KiCad_Thermal_Sim) (`v0.6.0+`) as an unmodified upstream git submodule.
+**Standalone IPC-2581 PCB Thermal & DC-Current Simulator** for **any EDA tool** (Altium Designer, Cadence Allegro/OrCAD, Siemens Xpedition/PADS, KiCad, Zuken, …) — no KiCad installation or `pcbnew` runtime required.
 
-## What's New in v0.2.2
+Powered by [`KiCad_Thermal_Sim`](https://github.com/PoeAlex/KiCad_Thermal_Sim) (`v0.6.2`) as an unmodified upstream git submodule.
 
-- **Synced `KiCad_Thermal_Sim v0.6.2`**:
-  - **Faster & Leaner Solver**: Spacing-aware multigrid coarsening (~40–50% fewer PCG iterations), lossless indexed column compression (`indexed_grid.py`) with dictionary-level Thomas factorization, fused native PCG direction updates, and active-edge native polygon rasterization.
-  - **Improved Board & Transient Physics**: Sub-cell board outlines/cutouts & `Eco1.User` contacts, narrow trace copper fractions, via barrel height & heat capacity, anisotropic FR4 / custom material overrides, incremental transient electro-thermal feedback, optional 0D die thermal capacity (`junction_capacity_j_k`), fixed-offset sink `R_th,self`, and peak-vs-final transient reporting.
-  - **GUI & Workflow**: Decimal comma support, Undo/Redo, reversible Group/Ungroup, persistent Pad Picker selection while filtering, quick flow pair/swap, automatic transient mode for PWL profiles, stackup cross-section preview, and memory pressure preflight warnings.
+![4-layer IPC-2581 thermal simulation result](docs/images/demo_heatmap.png)
 
-## What's New in v0.2.1
+## Scope & Physics
 
-- **Synced `KiCad_Thermal_Sim v0.6.1`**:
-  - **Closed Enclosure Mode (`environment_mode` / `--environment-mode`)**: Couples top (`h_conv`) and uncovered bottom (`h_conv_bottom`) surfaces directly to the 0D enclosure/heatsink sink node (or fixed enclosure temperature) so 100% of PCB heat flows through the enclosure (`T_hs = T_amb + R_th,hs * P_total`), working both with and without a TIM pad, with TIM-pad vs. internal convection breakdown in the HTML report and `summary.json`.
-  - **Specific Blocking Input Feedback**: Per-field GUI validation and detailed preflight messages identify exact invalid fields, missing pad names, unbalanced current nets (with amp imbalance), invalid power/PWL sources, and unwritable output paths.
-  - **Automatic Settings Snapshot per Run**: Every GUI and headless simulation run automatically saves `thermal_sim_settings.json` inside its output directory alongside the report and results.
+FabThermSim is a fast, layout-oriented **2.5D multi-layer finite-difference (FDM)** thermal and DC Joule-heating simulator designed for quick engineering trade-offs:
 
-## What's New in v0.2.0
+- Locate hotspots across all copper layers (`F.Cu` to `B.Cu`, including inner planes)
+- Evaluate copper pours, thermal via stitching, and DC current paths (`A/mm²`, via current overload)
+- Compare heatsink / TIM placements (`Top` vs. `Bottom`, open air vs. closed enclosure) and stackup variants
 
-- **Synced `KiCad_Thermal_Sim v0.6.0`**:
-  - Multi-pad heat-source groups (`Area` / `Equal` distribution) with optional **`R_th,jc`** coupled as a **0D junction node** directly in the thermal solver (eliminating artificial `T_j < T_pad,max` uniform-flux artifacts; `R_th,jc` remains fully optional).
-  - HTML report overhaul: visual stackup diagram, **Custom Stackup** header pill, interactive per-pad transient temperature chart (**Hotspot / Average / Junction (`T_j`)** toggle, legend filtering, and CSV export), and editable self-saving report notes (`Ctrl+S`, file-handle caching, auto-save).
-  - In-dialog **Report Notes** tab (stays editable while solving via the inline footer progress bar), **Edit Report** live-save server, and **Custom Stackup** thickness override tab.
-- **FabThermSim GUI & IPC-2581 Improvements**:
-  - Default simulation output folder automatically resolves to the loaded IPC-2581 board's directory.
-  - Resizable main workspace splitter and full `stack_info` propagation into the **Stackup** tab.
-  - Deduplication of IPC-2581 vias and holes across `PadStack` and `DRILL` layers.
+*Note: This is a practical 2.5D PCB conduction/convection solver, not a full 3D CFD/FEA package.*
 
-## Highlights
+## Download & Installation
 
-- **Pure IPC-2581 Input (`.xml`, `.cvg`, `.zip`)**: Parses IPC-2581 Rev A/B/C files directly using Python's standard library XML streaming parser—no KiCad installation or `pcbnew` runtime required.
-- **Full Thermal & Electro-Thermal Engine**:
-  - 2.5D multi-layer finite-difference thermal solver (steady-state & BDF2 transient with PWL power profiles and early steady-state stop, `0.01 mm` minimum cell size, custom grids up to **400M** nodes; unified matrix-free thermal solver with pure-NumPy Cholesky coarse solve, `v0.5.6` cut 93.7M-node Peak RAM by 240 MiB to ~4.75 GiB, ~55–85 MB/M thermal or ~85–130 MB/M with Current Heating)
-  - DC current-flow Joule heating solver (pad-to-pad flows, equipotential sharing, 12-level `int64` Geometric-Aggregation `float32` Galerkin Multigrid PCG accelerated by ABI v6 OpenMP CSR kernels `connected_components`, `spmv`, `jacobi_smooth`, `galerkin_coarsen`, pure-NumPy dense Cholesky/solve for `<= 1500`-node nets & coarse levels, 2-pass electro-thermal coupling, via barrel current density & peak-gap diagnostics)
-  - **Zero-SciPy Runtime**: Requires only `numpy` and `matplotlib` (optional `wxPython` for the desktop GUI)
-  - Universal Native C++/OpenMP v6 acceleration for Windows (`thermalsim_core.dll`), Linux (`libthermalsim_core.so`), and macOS Universal2 (`libthermalsim_core.dylib`), featuring Compact Low-RAM operators, symmetric Red-Black Z-line Thomas smoother, OpenMP CSR electrical kernels, 64-thread OpenMP cap, x86-64 AVX2/FMA build flags, and automatic pure-NumPy fallback
-  - Automatic stackup extraction from IPC-2581 (with optional manual override in the **Stackup** tab) and IPC-2581 via/hole deduplication across `PadStack` and `DRILL` layers
-  - Multi-pad heat-source groups (`Area` / `Equal`) with optional solver-coupled 0D junction nodes (`R_th,jc` / `T_j` / `R_th,ja`)
-  - Heatsink / thermal-pad boundary support (from IPC-2581 layers or explicit CLI/GUI rectangle & polygon regions, attachable to **Bottom (`B.Cu`)** or **Top (`F.Cu`)** via `--heatsink-side`, with automatic `<board>.fabthermsim.json` sidecar persistence, `Save...`/`Load...` presets, `--heatsink-file`, and per-run `heatsink_geometry.json` snapshots)
-  - Interactive HTML report (visual stackup diagram, per-pad transient chart with CSV export, editable self-saving notes), thermal & current-density plots, `summary.json`, parameter sweeps, and run comparisons
-- **CLI & Standalone Desktop GUI**: Headless JSON CLI (`fabthermsim`) and optional wxPython desktop GUI (`fabthermsim-gui`, or direct `FabThermSim.py` in release bundles) featuring a resizable split workspace, live **Report Notes** tab, and an embedded **Interactive 2D PCB Viewer** for direct pad selection, net highlighting, heatsink side selection, and mouse-drag/connected-point heatsink region drawing.
+### Option A: Prebuilt Universal Release ZIP (Recommended for End Users)
 
-## Installation
+1. Download the latest `FabThermSim-vX.Y.Z.zip` from [GitHub Releases](https://github.com/PoeAlex/FabThermSim/releases) and extract it.
+   - Bundles prebuilt **Native C++/OpenMP v6** binaries for Windows (`x64`), Linux (`x86_64`), and macOS (`Universal2`) — no C++ compiler required.
+2. Install Python dependencies (Python 3.10+):
 
-Clone with submodules:
+```bash
+pip install -r requirements.txt
+# Optional: for the standalone desktop GUI
+pip install wxPython>=4.2
+```
+
+3. Run directly from the extracted folder:
+
+```bash
+python3 FabThermSim.py                          # Launch desktop GUI
+python3 FabThermSim.py examples/demo_board.xml  # Open a board in GUI
+python3 FabThermSim.py inspect board.xml        # Headless CLI
+```
+
+### Option B: From Source (Developers)
+
+Clone **with submodules**:
 
 ```bash
 git clone --recursive https://github.com/PoeAlex/FabThermSim.git
@@ -56,7 +53,7 @@ Build the optional (recommended) native C++/OpenMP acceleration library:
 python3 scripts/build_native.py
 ```
 
-Install the package (CLI/API only, or with GUI/dev extras):
+Install in **editable** mode:
 
 ```bash
 pip install -e .
@@ -66,37 +63,54 @@ pip install -e ".[gui]"
 pip install -e ".[dev]"
 ```
 
+> **Note:** Install from a source checkout with `pip install -e .` (editable). A non-editable `pip install .` does not bundle the `upstream/KiCad_Thermal_Sim` git submodule; for standalone distribution, use the Release ZIP or `scripts/build_release_zip.py`.
+
 ## Quick Start
+
+Try it immediately with the included 4-layer demo board ([`examples/demo_board.xml`](examples/demo_board.xml)):
 
 ```bash
 # Inspect an IPC-2581 board (layers, stackup, components, pads, nets)
-fabthermsim inspect board.xml
+fabthermsim inspect examples/demo_board.xml --pretty
 
 # Check bundled upstream ThermalSim version and native C++/OpenMP status
 fabthermsim sync-info --pretty
-# (Or in standalone release ZIPs: python FabThermSim.py sync-info --pretty)
 
-# Run a steady-state thermal simulation
-fabthermsim run board.xml --steady-state --pad U1.37=2.5W --out ./results
+# Run a steady-state thermal + DC current-flow simulation
+fabthermsim run examples/demo_board.xml --steady-state \
+  --pad U1.1=2.5W --current-flow "J1.1->U1.2:8A" --use-heatsink --out ./results --pretty
 
 # Run with an explicit heatsink rectangle (x,y,w,h in KiCad Y-down mm) on top (F.Cu) or bottom (B.Cu)
-fabthermsim run board.xml --steady-state --pad U1.37=2.5W \
-  --use-heatsink --heatsink-side top --heatsink-rect 10,10,20,20 --out ./results
+fabthermsim run examples/demo_board.xml --steady-state --pad U1.1=2.5W \
+  --use-heatsink --heatsink-side top --heatsink-rect 14,8,16,14 --out ./results
 
 # Run with an explicit connected-point polygon heatsink (x1,y1;x2,y2;... in KiCad Y-down mm)
-fabthermsim run board.xml --steady-state --pad U1.37=2.5W \
+fabthermsim run examples/demo_board.xml --steady-state --pad U1.1=2.5W \
   --use-heatsink --heatsink-poly "10,10;30,10;30,20;20,20;20,30;10,30" --out ./results
 
 # Reuse a saved TIM heatsink geometry file (<board>.fabthermsim.json)
 fabthermsim run board.xml --steady-state --pad U1.37=2.5W \
   --heatsink-file board.fabthermsim.json --out ./results
 
-# Run a DC current-flow Joule heating simulation
-fabthermsim run board.xml --steady-state --current-flow "J1.1->U1.1,U1.2:12A" --out ./results
-
-# Launch the standalone desktop GUI (or run `python3 FabThermSim.py` / drag-drop a `.xml` in release bundles)
-fabthermsim-gui board.xml --heatsink-side bottom
+# Launch the standalone desktop GUI
+fabthermsim-gui examples/demo_board.xml --heatsink-side bottom
 ```
+
+*(In extracted release ZIPs, replace `fabthermsim` / `fabthermsim-gui` with `python3 FabThermSim.py`.)*
+
+## Highlights
+
+- **Pure IPC-2581 Input (`.xml`, `.cvg`, `.zip`)**: Parses IPC-2581 Rev A/B/C files directly using Python's standard library XML streaming parser—no KiCad installation or `pcbnew` runtime required.
+- **Full Thermal & Electro-Thermal Engine**:
+  - 2.5D multi-layer finite-difference thermal solver (steady-state & BDF2 transient with PWL power profiles and early steady-state stop, `0.01 mm` minimum cell size, custom grids up to **400M** nodes; spacing-aware multigrid coarsening and lossless indexed column compression `indexed_grid.py`)
+  - DC current-flow Joule heating solver (pad-to-pad flows, equipotential sharing, 12-level `int64` Geometric-Aggregation `float32` Galerkin Multigrid PCG accelerated by ABI v6 OpenMP CSR kernels, 2-pass / transient electro-thermal coupling, via barrel current density & peak-gap diagnostics)
+  - **Zero-SciPy Runtime**: Requires only `numpy` and `matplotlib` (optional `wxPython` for the desktop GUI)
+  - Universal Native C++/OpenMP v6 acceleration for Windows, Linux, and macOS Universal2 with automatic pure-NumPy fallback
+  - Automatic stackup extraction from IPC-2581 (with optional manual override in the **Stackup** tab), sub-cell board outlines/cutouts, and IPC-2581 via/hole deduplication across `PadStack` and `DRILL` layers
+  - Multi-pad heat-source groups (`Area` / `Equal`) with optional solver-coupled 0D junction nodes (`R_th,jc` / `T_j` / `R_th,ja` / `junction_capacity_j_k`) and **Closed Enclosure Mode** (`--environment-mode closed_enclosure`)
+  - Heatsink / thermal-pad boundary support (from IPC-2581 layers or explicit CLI/GUI rectangle & polygon regions, attachable to **Bottom (`B.Cu`)** or **Top (`F.Cu`)** via `--heatsink-side`, with automatic `<board>.fabthermsim.json` sidecar persistence, `Save...`/`Load...` presets, `--heatsink-file`, and per-run `heatsink_geometry.json` snapshots)
+  - Interactive HTML report (visual stackup diagram, per-pad transient chart with CSV export, editable self-saving notes), thermal & current-density plots, `summary.json`, `thermal_sim_settings.json`, parameter sweeps, and run comparisons
+- **CLI & Standalone Desktop GUI**: Headless JSON CLI (`fabthermsim`) and optional wxPython desktop GUI (`fabthermsim-gui`, or direct `FabThermSim.py` in release bundles) featuring a resizable split workspace, live **Report Notes** tab, and an embedded **Interactive 2D PCB Viewer** for direct pad selection, net highlighting, heatsink side selection, and mouse-drag/connected-point heatsink region drawing.
 
 ## Standalone Desktop GUI & Single-Window 2D PCB Viewer
 
@@ -124,7 +138,7 @@ Universal release archives bundle prebuilt native binaries inside `engine/KiCad_
 
 Verify that native acceleration is active on your system:
 
-- **CLI**: Run `fabthermsim sync-info --pretty` (or `python FabThermSim.py sync-info --pretty` from an extracted release ZIP) and confirm `"has_native_core": true`, `"native_core_version": 6`, `"has_native_pcg": true`, `"has_native_zline": true`, and `"has_native_csr": true`.
+- **CLI**: Run `fabthermsim sync-info --pretty` (or `python3 FabThermSim.py sync-info --pretty` from an extracted release ZIP) and confirm `"has_native_core": true`, `"native_core_version": 6`, `"has_native_pcg": true`, `"has_native_zline": true`, and `"has_native_csr": true`.
 - **Desktop GUI**: Check the **Engine** indicator in the left **Board & Stackup Summary** panel and status bar, which shows `Engine: Native C++/OpenMP v6 (multi-core)` when active (or fallback status if missing).
 
 ## Architecture (Strategy C)
@@ -132,11 +146,17 @@ Verify that native acceleration is active on your system:
 - `upstream/KiCad_Thermal_Sim/` — Unmodified upstream git submodule tracking `origin/master`.
 - `src/fabthermsim/ipc2581/` — Zero-dependency IPC-2581 XML/archive parser & normalized data models.
 - `src/fabthermsim/pcbnew_shim.py` — Standalone `pcbnew` compatibility layer (active only when real `pcbnew` is absent or when loading IPC-2581).
-- `src/fabthermsim/board_adapter.py` — Translates `IPC2581Document` to a duck-typed `BOARD` API (Y-flip, nanometers, stackup, pads, tracks, arcs, vias, zones with cutouts, negative polarity copper, heatsinks).
+- `src/fabthermsim/board_adapter.py` — Translates `IPC2581Document` to a duck-typed `BOARD` API (Y-flip, nanometers, stackup, outlines/cutouts, pads, tracks, arcs, vias, zones with cutouts, negative polarity copper, heatsinks).
 - `src/fabthermsim/upstream_bridge.py` — Imports and bridges upstream solver/reporting/GUI modules safely.
 - `src/fabthermsim/board_view_model.py`, `board_canvas.py` — Pure-Python 2D PCB view model, viewport transforms, exact rotated-shape pad hit-testing, and optional wxPython 2D canvas & visual pad picker.
 - `src/fabthermsim/api.py`, `cli.py`, `gui.py` — Standalone Python API, JSON CLI, and wxPython desktop application.
 - `scripts/sync_upstream.py` — Automated upstream submodule sync, native rebuild, and contract verification. See [UPSTREAM_SYNC.md](UPSTREAM_SYNC.md).
+
+## Documentation & Contributing
+
+- [CHANGELOG.md](CHANGELOG.md) — Release notes and change history
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Developer setup, Strategy C rules, and PR guidelines
+- [UPSTREAM_SYNC.md](UPSTREAM_SYNC.md) — Upstream submodule sync workflow
 
 ## License
 

@@ -1,0 +1,61 @@
+name: Bug Report
+description: Report a bug, IPC-2581 parsing issue, or simulation discrepancy
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please fill in the details below so we can reproduce it quickly.
+  - type: dropdown
+    id: eda_tool
+    attributes:
+      label: EDA Tool (that exported the IPC-2581 file)
+      options:
+        - KiCad
+        - Altium Designer
+        - Cadence Allegro / OrCAD
+        - Siemens Xpedition / PADS
+        - Zuken CR-8000 / eCADSTAR
+        - Other / Synthetic
+        - N/A (not board-specific)
+    validations:
+      required: true
+  - type: dropdown
+    id: ipc_rev
+    attributes:
+      label: IPC-2581 Revision
+      options:
+        - Rev C
+        - Rev B
+        - Rev A
+        - Unknown
+        - N/A
+    validations:
+      required: true
+  - type: input
+    id: os_python
+    attributes:
+      label: Operating System & Python Version
+      placeholder: "e.g., Windows 11 / Python 3.12, Ubuntu 24.04 / Python 3.12, macOS 15 / Python 3.11"
+    validations:
+      required: true
+  - type: textarea
+    id: sync_info
+    attributes:
+      label: Output of `fabthermsim sync-info --pretty`
+      description: Helps us verify the bundled engine version and native C++/OpenMP core status.
+      render: json
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened & steps to reproduce
+      description: Include the command or GUI steps, expected behavior, and actual output/traceback.
+    validations:
+      required: true
+  - type: textarea
+    id: snippet
+    attributes:
+      label: Minimal / anonymized IPC-2581 XML snippet (optional)
+      description: If this is an IPC-2581 parsing or geometry issue, a small anonymized excerpt (e.g., Stackup, PadStackDef, LayerFeature) is extremely helpful.
+      render: xml

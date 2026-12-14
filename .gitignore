@@ -9,11 +9,12 @@ dist/
 .installed.cfg
 *.egg
 
-# Virtual environments
+# Virtual environments & lockfiles
 .venv/
 venv/
 env/
 ENV/
+uv.lock
 
 # Testing / coverage / tooling caches
 .pytest_cache/
@@ -28,6 +29,7 @@ coverage.xml
 Thermalsim_*/
 thermal_sim_last_settings.json
 *.png
+!docs/images/*.png
 *.html
 debug_log.txt
 

@@ -172,7 +172,7 @@ FabThermSim parses IPC-2581 (`.xml`, `.cvg`, `.zip`) board files directly and ru
 
 ## Requirements
 
-- Python 3.9 or newer
+- Python 3.10 or newer
 - Install core simulation dependencies:
 
 ```bash

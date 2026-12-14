@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -280,10 +281,13 @@ def test_from_board_synthetic_multilayer_geometry_and_colors():
 
 def test_from_board_real_kicad_cli_export(tmp_path):
     """Verify ``BoardViewModel.from_board`` on real KiCad 10 IPC-2581 exports."""
-    an4867_pcb = Path("/home/prolokant/Work/AN4867_L9960_ThermalTest/AN4867_L9960.kicad_pcb")
-    esp32_pcb = Path("/home/prolokant/Work/ESP32_RGB/ESP32_RGB.kicad_pcb")
-    if not an4867_pcb.exists() or shutil.which("kicad-cli") is None:
-        pytest.skip("Real KiCad board or kicad-cli unavailable")
+    boards_dir = os.environ.get("FABTHERMSIM_REAL_BOARDS_DIR")
+    if not boards_dir or shutil.which("kicad-cli") is None:
+        pytest.skip("Set FABTHERMSIM_REAL_BOARDS_DIR and install kicad-cli to run real KiCad board tests")
+    an4867_pcb = Path(boards_dir) / "AN4867_L9960_ThermalTest" / "AN4867_L9960.kicad_pcb"
+    esp32_pcb = Path(boards_dir) / "ESP32_RGB" / "ESP32_RGB.kicad_pcb"
+    if not an4867_pcb.exists():
+        pytest.skip(f"Real KiCad board not found at {an4867_pcb}")
 
     ipc_xml = tmp_path / "an4867.xml"
     res = subprocess.run(

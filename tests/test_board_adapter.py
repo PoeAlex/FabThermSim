@@ -14,7 +14,7 @@ _TESTS_DIR = str(Path(__file__).resolve().parent)
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 
-from fabthermsim import pcbnew_shim
+from fabthermsim import pcbnew_shim, upstream_bridge
 from fabthermsim.board_adapter import IPC2581Board, adapt_document_to_board
 from fabthermsim.ipc2581 import (
     BoundingBox,
@@ -1316,6 +1316,320 @@ def test_duplicate_ipc2581_vias_do_not_halve_electrical_via_current():
     summary = res.net_summaries[0]
     assert len(summary.top_vias) == 6
     assert sum(v.current_a for v in summary.top_vias) == pytest.approx(18.0, rel=1e-3)
+
+
+@pytest.mark.parametrize("steady_state", [True, False])
+def test_top_heatsink_indexed_grid_vias_and_junction_z_mirror_symmetry(
+    tmp_path: Path,
+    steady_state: bool,
+):
+    """Verify Z-mirror parity for ``heatsink_side='top'`` with indexed_grid, blind vias, and R_th,jc."""
+    hapi = upstream_bridge.get_headless_api()
+
+    def _build_4l_doc(mirrored: bool) -> IPC2581Document:
+        cu_specs = [
+            ("F.Cu", 0.070, "TOP"),
+            ("In1.Cu", 0.035, "INTERNAL"),
+            ("In2.Cu", 0.035, "INTERNAL"),
+            ("B.Cu", 0.035, "BOTTOM"),
+        ]
+        gaps = (0.20, 0.80, 0.30)
+        if mirrored:
+            cu_specs = [
+                ("F.Cu", 0.035, "TOP"),
+                ("In1.Cu", 0.035, "INTERNAL"),
+                ("In2.Cu", 0.035, "INTERNAL"),
+                ("B.Cu", 0.070, "BOTTOM"),
+            ]
+            gaps = tuple(reversed(gaps))
+
+        pad_layer = "B.Cu" if mirrored else "F.Cu"
+        via_layers = ("In2.Cu", "B.Cu") if mirrored else ("F.Cu", "In1.Cu")
+        trace_layer = "B.Cu" if mirrored else "F.Cu"
+
+        return IPC2581Document(
+            revision="C",
+            units_original="MILLIMETER",
+            step_name="INDEXED_Z_MIRROR",
+            stackup=IPC2581Stackup(
+                name="4L",
+                copper_layers=tuple(
+                    IPC2581CopperLayer(order=i, name=nm, thickness_mm=th, side=side)
+                    for i, (nm, th, side) in enumerate(cu_specs)
+                ),
+                dielectric_layers=tuple(
+                    IPC2581DielectricLayer(
+                        order=i,
+                        name=f"D{i + 1}",
+                        layer_type="core" if i == 1 else "prepreg",
+                        thickness_mm=g,
+                        sequence=2 * i + 2,
+                    )
+                    for i, g in enumerate(gaps)
+                ),
+                dielectric_gaps_mm=gaps,
+                board_thickness_mm=sum(gaps) + sum(th for _, th, _ in cu_specs),
+            ),
+            layers={
+                nm: IPC2581LayerDef(name=nm, layer_function="CONDUCTOR", side=side)
+                for nm, _, side in cu_specs
+            },
+            board_outline=Polygon2D(
+                points=(
+                    Point2D(0.0, -24.0),
+                    Point2D(24.0, -24.0),
+                    Point2D(24.0, 0.0),
+                    Point2D(0.0, 0.0),
+                )
+            ),
+            board_bbox=BoundingBox(0.0, -24.0, 24.0, 0.0),
+            components={
+                "U1": IPC2581Component(
+                    refdes="U1",
+                    value="FET",
+                    package_ref="SO8",
+                    layer_ref=pad_layer,
+                    x_mm=12.0,
+                    y_mm=-12.0,
+                ),
+            },
+            pads=(
+                IPC2581Pad(
+                    component_ref="U1",
+                    pin="1",
+                    net_name="PWR",
+                    layer_refs=(pad_layer,),
+                    x_mm=12.0,
+                    y_mm=-12.0,
+                    shape="RECT_CENTER",
+                    width_mm=4.0,
+                    height_mm=4.0,
+                ),
+            ),
+            # Narrow trace triggers trace_fraction -> simple_grid=False -> use_indexed=True
+            traces=(
+                IPC2581Trace(
+                    layer_ref=trace_layer,
+                    start=Point2D(3.0, -12.0),
+                    end=Point2D(21.0, -12.0),
+                    width_mm=0.2,
+                    net_name="PWR",
+                ),
+            ),
+            # Blind via populates _barrels
+            vias=(
+                IPC2581ViaOrHole(
+                    name="BV1",
+                    x_mm=10.5,
+                    y_mm=-12.0,
+                    drill_x_mm=0.3,
+                    drill_y_mm=0.3,
+                    outer_diameter_mm=0.6,
+                    plating_status="VIA",
+                    layer_refs=via_layers,
+                    net_name="PWR",
+                ),
+            ),
+            eco1_shapes=(
+                IPC2581DocumentShape(
+                    layer_ref="User.Eco1",
+                    kind="RECT",
+                    bbox=BoundingBox(4.0, -20.0, 20.0, -4.0),
+                    filled=True,
+                ),
+            ),
+            nets={"PWR": IPC2581Net(name="PWR", net_code=1)},
+        )
+
+    base_cfg = {
+        "power_pads": [
+            {
+                "ref": "U1",
+                "pad": "1",
+                "name": "U1.1",
+                "power": 2.5,
+                "rth_jc_k_w": 5.0,
+                **({} if steady_state else {"junction_capacity_j_k": 0.05}),
+            }
+        ],
+        "steady_state": steady_state,
+        "time": 1.0,
+        "time_stepping": "uniform",
+        "res": 0.5,
+        "amb": 25.0,
+        "h_conv": 12.0,
+        "h_conv_bottom": 6.0,
+        "use_heatsink": True,
+        "pad_sink_mode": "heatsink",
+        "heatsink_rth_kw": 2.0,
+        "heatsink_mass_g": 20.0,
+        "pad_k": 3.0,
+        "pad_th": 0.5,
+        "compute_engine": "fast_native",
+    }
+
+    doc_orig = _build_4l_doc(mirrored=False)
+    doc_mirrored = _build_4l_doc(mirrored=True)
+
+    board_top = adapt_document_to_board(doc_orig, heatsink_side="top")
+    res_top = hapi.run_headless_simulation(
+        board_top,
+        {**base_cfg, "heatsink_side": "top"},
+        out_dir=tmp_path / f"top_{steady_state}",
+        generate_plots=False,
+        generate_html=False,
+    )
+
+    # Mirrored twin has bottom-side heatsink and swapped h_conv / h_conv_bottom
+    board_bot_mirror = adapt_document_to_board(doc_mirrored, heatsink_side="bottom")
+    res_bot_mirror = hapi.run_headless_simulation(
+        board_bot_mirror,
+        {
+            **base_cfg,
+            "heatsink_side": "bottom",
+            "h_conv": 6.0,
+            "h_conv_bottom": 12.0,
+        },
+        out_dir=tmp_path / f"bot_mirror_{steady_state}",
+        generate_plots=False,
+        generate_html=False,
+    )
+
+    assert res_top["status"] == "ok"
+    assert res_bot_mirror["status"] == "ok"
+    assert res_top["temperatures"]["max_c"] == pytest.approx(
+        res_bot_mirror["temperatures"]["max_c"], abs=1e-3
+    )
+    assert res_top["temperatures"]["mean_c"] == pytest.approx(
+        res_bot_mirror["temperatures"]["mean_c"], abs=1e-3
+    )
+
+    layers_top = res_top["temperatures"]["layers"]
+    layers_bot = res_bot_mirror["temperatures"]["layers"]
+    for i in range(4):
+        assert layers_top[i]["max_c"] == pytest.approx(layers_bot[3 - i]["max_c"], abs=1e-3)
+        assert layers_top[i]["mean_c"] == pytest.approx(layers_bot[3 - i]["mean_c"], abs=1e-3)
+
+    ps_top = res_top["pad_rth"][0]
+    ps_bot = res_bot_mirror["pad_rth"][0]
+    assert ps_top["t_j_c"] == pytest.approx(ps_bot["t_j_c"], abs=1e-3)
+    if not steady_state:
+        assert ps_top["peak_t_j_c"] == pytest.approx(ps_bot["peak_t_j_c"], abs=1e-3)
+
+    # Sanity check: on the original board (pad on F.Cu), top heatsink must be cooler than bottom heatsink
+    board_bot_orig = adapt_document_to_board(doc_orig, heatsink_side="bottom")
+    res_bot_orig = hapi.run_headless_simulation(
+        board_bot_orig,
+        {**base_cfg, "heatsink_side": "bottom"},
+        out_dir=tmp_path / f"bot_orig_{steady_state}",
+        generate_plots=False,
+        generate_html=False,
+    )
+    assert res_bot_orig["status"] == "ok"
+    assert res_top["temperatures"]["max_c"] < res_bot_orig["temperatures"]["max_c"] - 5.0
+
+
+def test_ipc2581_board_polygon_outline_and_cutout_subcell_fraction(tmp_path: Path):
+    """Verify ``IPC2581Board.GetBoardPolygonOutlines`` feeds sub-cell outlines and cutouts to upstream."""
+    pcb = pcbnew_shim.ensure_pcbnew_shim(force=True)
+    gm = upstream_bridge.get_geometry_mapper()
+    hapi = upstream_bridge.get_headless_api()
+
+    # L-shaped board: 30x30 mm minus top-right 10x10 mm notch, plus an interior 6x6 mm cutout
+    outline = Polygon2D(
+        points=(
+            Point2D(0.0, -30.0),
+            Point2D(30.0, -30.0),
+            Point2D(30.0, -10.0),
+            Point2D(20.0, -10.0),
+            Point2D(20.0, 0.0),
+            Point2D(0.0, 0.0),
+        ),
+        cutouts=(
+            (
+                Point2D(6.0, -24.0),
+                Point2D(12.0, -24.0),
+                Point2D(12.0, -18.0),
+                Point2D(6.0, -18.0),
+            ),
+        ),
+    )
+    doc = IPC2581Document(
+        revision="C",
+        units_original="MILLIMETER",
+        step_name="L_CUTOUT",
+        stackup=IPC2581Stackup(
+            name="2L",
+            copper_layers=(
+                IPC2581CopperLayer(order=0, name="F.Cu", thickness_mm=0.035, side="TOP"),
+                IPC2581CopperLayer(order=1, name="B.Cu", thickness_mm=0.035, side="BOTTOM"),
+            ),
+            dielectric_layers=(
+                IPC2581DielectricLayer(order=0, name="CORE", layer_type="core", thickness_mm=1.53, sequence=1),
+            ),
+            dielectric_gaps_mm=(1.53,),
+            board_thickness_mm=1.60,
+        ),
+        layers={
+            "F.Cu": IPC2581LayerDef(name="F.Cu", layer_function="CONDUCTOR", side="TOP"),
+            "B.Cu": IPC2581LayerDef(name="B.Cu", layer_function="CONDUCTOR", side="BOTTOM"),
+        },
+        board_outline=outline,
+        board_bbox=BoundingBox(0.0, -30.0, 30.0, 0.0),
+        components={
+            "U1": IPC2581Component(refdes="U1", value="IC", package_ref="SO8", layer_ref="F.Cu", x_mm=10.0, y_mm=-10.0),
+        },
+        pads=(
+            IPC2581Pad(
+                component_ref="U1",
+                pin="1",
+                net_name="VCC",
+                layer_refs=("F.Cu",),
+                x_mm=10.0,
+                y_mm=-10.0,
+                shape="RECT_CENTER",
+                width_mm=3.0,
+                height_mm=3.0,
+            ),
+        ),
+        nets={"VCC": IPC2581Net(name="VCC", net_code=1)},
+    )
+
+    board = adapt_document_to_board(doc)
+    poly_set = pcb.SHAPE_POLY_SET()
+    assert board.GetBoardPolygonOutlines(poly_set) is True
+    assert poly_set.OutlineCount() == 1
+    assert poly_set.HoleCount(0) == 1
+
+    copper_ids, _ = hapi._detect_copper_layers(board)
+    state = gm.build_geometry_state(
+        board=board,
+        copper_ids=copper_ids,
+        rows=30,
+        cols=30,
+        x_min=0.0,
+        y_min=0.0,
+        res=1.0,
+        settings={},
+        pads_list=[],
+    )
+    assert state.board_fraction is not None
+    # Y-down: y in [0, 30]. Notch is x in [20, 30], y in [0, 10] -> row=5, col=25 must be void (0.0)
+    assert state.board_fraction[5, 25] == pytest.approx(0.0)
+    # Interior cutout is x in [6, 12], y in [18, 24] -> row=21, col=9 must be void (0.0)
+    assert state.board_fraction[21, 9] == pytest.approx(0.0)
+    # Solid PCB interior at x=10, y=10 -> row=10, col=10 must be 1.0
+    assert state.board_fraction[10, 10] == pytest.approx(1.0)
+
+    res = hapi.run_headless_simulation(
+        board,
+        {"power_pads": {"U1.1": 1.0}, "steady_state": True, "res": 1.0},
+        out_dir=tmp_path / "l_cutout_out",
+        generate_plots=False,
+        generate_html=False,
+    )
+    assert res["status"] == "ok"
+    assert res["temperatures"]["max_c"] > 25.0
 
 
 
