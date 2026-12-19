@@ -249,7 +249,7 @@ def _should_keep_data(dest: str) -> bool:
         return False
     if norm.startswith("matplotlib/mpl-data/fonts/"):
         base = norm.rsplit("/", 1)[-1]
-        if base.startswith("DejaVuSans") and base.endswith(".ttf"):
+        if base.startswith(("DejaVuSans", "LastResortHE-Regular")) and base.endswith(".ttf"):
             return True
         if base.endswith((".ttf", ".otf", ".afm")):
             return False
