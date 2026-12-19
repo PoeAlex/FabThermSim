@@ -54,6 +54,6 @@ curl -fsSL -o "$TOOL_BIN" \
 chmod +x "$TOOL_BIN"
 
 OUT_FILE="$OUT_DIR/FabThermSim-v${VERSION}-Linux-x86_64.AppImage"
-ARCH=x86_64 "$TOOL_BIN" --appimage-extract-and-run --no-appstream --comp xz "$APPDIR" "$OUT_FILE"
+ARCH=x86_64 "$TOOL_BIN" --appimage-extract-and-run --no-appstream --comp zstd "$APPDIR" "$OUT_FILE"
 chmod +x "$OUT_FILE"
 ls -lh "$OUT_FILE"

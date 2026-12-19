@@ -7,7 +7,7 @@ All notable changes to **FabThermSim** are documented in this file.
 ### Added
 - **Standalone Desktop Bundles (No Python Required)**:
   - **Windows (x64)**: Per-User Inno Setup installer (`FabThermSim-vX.Y.Z-Windows-x64-Setup.exe`, LZMA2/ultra64, no admin rights required, optional `.ipc2581`/`.cvg` association) and portable ZIP (`FabThermSim-vX.Y.Z-Windows-x64-Portable.zip`).
-  - **Linux (x86_64)**: Self-contained AppImage (`FabThermSim-vX.Y.Z-Linux-x86_64.AppImage`, xz-compressed).
+  - **Linux (x86_64)**: Self-contained AppImage (`FabThermSim-vX.Y.Z-Linux-x86_64.AppImage`, zstd-compressed).
   - **macOS (arm64)**: Standalone `.app` bundle (`FabThermSim-vX.Y.Z-macOS-arm64.zip`).
   - Trimmed PyInstaller `--onedir` spec (`packaging/fabthermsim.spec`) excluding unused `wx`, `matplotlib`, `fontTools`, `numpy`, locale, and sample-data bloat while preserving full `wx.adv`, `matplotlib` Agg PNG plotting, and Native C++/OpenMP v6 acceleration.
   - Automated frozen smoke tests in CI (`wx`, `wx.adv`, `matplotlib`, native ABI v6, and full `examples/demo_board.xml` simulation).
