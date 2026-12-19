@@ -16,6 +16,7 @@ import argparse
 import copy
 import gc
 import inspect
+import json
 import os
 from pathlib import Path
 import sys
@@ -72,6 +73,94 @@ WX_INSTALL_MESSAGE = (
     "or:\n"
     "  pip install wxPython"
 )
+
+
+def _find_app_icon_path() -> Optional[Path]:
+    """Locate the FabThermSim application icon PNG across dev, ZIP, and frozen layouts."""
+    candidates: List[Path] = []
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates.append(Path(meipass) / "assets" / "fabthermsim.png")
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates.append(exe_dir / "_internal" / "assets" / "fabthermsim.png")
+        candidates.append(exe_dir / "assets" / "fabthermsim.png")
+
+    pkg_dir = Path(__file__).resolve().parent
+    candidates.append(pkg_dir.parent.parent / "assets" / "fabthermsim.png")
+    candidates.append(pkg_dir.parent / "assets" / "fabthermsim.png")
+    try:
+        candidates.append(upstream_bridge.get_upstream_dir() / "ThermalSim_icon.png")
+    except Exception:
+        pass
+
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
+def _recent_boards_config_path() -> Optional[Path]:
+    """Return the per-user ``recent_boards.json`` path, or ``None`` if disabled."""
+    if os.environ.get("FABTHERMSIM_NO_CONFIG") == "1":
+        return None
+    if os.name == "nt":
+        base = os.environ.get("APPDATA")
+        if base:
+            return Path(base) / "FabThermSim" / "recent_boards.json"
+        return Path.home() / "AppData" / "Roaming" / "FabThermSim" / "recent_boards.json"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "FabThermSim" / "recent_boards.json"
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base_dir = Path(xdg) if xdg else (Path.home() / ".config")
+    return base_dir / "fabthermsim" / "recent_boards.json"
+
+
+def _load_recent_boards(max_items: int = 8) -> List[str]:
+    """Load the deduplicated list of recently opened board paths."""
+    cfg_path = _recent_boards_config_path()
+    if cfg_path is None or not cfg_path.is_file():
+        return []
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if not isinstance(data, list):
+            return []
+        result: List[str] = []
+        seen = set()
+        for item in data:
+            if not isinstance(item, str) or not item.strip():
+                continue
+            if item in seen:
+                continue
+            seen.add(item)
+            result.append(item)
+            if len(result) >= max_items:
+                break
+        return result
+    except Exception:
+        return []
+
+
+def _record_recent_board(path: str, max_items: int = 8) -> List[str]:
+    """Prepend ``path`` to the recent boards list and persist it best-effort."""
+    resolved = str(Path(path).resolve()) if path else ""
+    existing = _load_recent_boards(max_items=max_items * 2)
+    updated: List[str] = []
+    if resolved:
+        updated.append(resolved)
+    for item in existing:
+        if item != resolved:
+            updated.append(item)
+        if len(updated) >= max_items:
+            break
+    cfg_path = _recent_boards_config_path()
+    if cfg_path is not None:
+        try:
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            cfg_path.write_text(json.dumps(updated, indent=2) + "\n", encoding="utf-8")
+        except Exception:
+            pass
+    return updated
 
 
 def _import_wx(wx_module: Optional[Any] = None) -> Optional[Any]:
@@ -1196,8 +1285,12 @@ def create_main_frame_class(wx: Any) -> type:
             self.controller.host_window = self
             if getattr(self.controller, "plugin", None) is not None:
                 self.controller.plugin.host_window = self
+            self._recent_menu: Optional[Any] = None
+            self._recent_item_ids: List[int] = []
+            self._apply_window_icon()
             self._build_menu()
             self._build_ui()
+            self._install_drop_target()
             engine_status = self.controller.get_engine_status()
             try:
                 self.CreateStatusBar()
@@ -1211,11 +1304,96 @@ def create_main_frame_class(wx: Any) -> type:
             self.Center()
             self.refresh_summary()
 
+        def _apply_window_icon(self) -> None:
+            """Set the window/taskbar icon from bundled assets when supported."""
+            if not hasattr(self, "SetIcon"):
+                return
+            icon_path = _find_app_icon_path()
+            if icon_path is None:
+                return
+            try:
+                if hasattr(wx, "Icon"):
+                    icon = wx.Icon(str(icon_path), getattr(wx, "BITMAP_TYPE_PNG", 0))
+                    if not hasattr(icon, "IsOk") or icon.IsOk():
+                        self.SetIcon(icon)
+                        return
+                if hasattr(wx, "Bitmap") and hasattr(wx, "Icon"):
+                    bmp = wx.Bitmap(str(icon_path), getattr(wx, "BITMAP_TYPE_PNG", 0))
+                    icon = wx.Icon()
+                    if hasattr(icon, "CopyFromBitmap"):
+                        icon.CopyFromBitmap(bmp)
+                        self.SetIcon(icon)
+            except Exception:
+                pass
+
+        def _install_drop_target(self) -> None:
+            """Allow dragging IPC-2581 board files directly onto the main window."""
+            if not hasattr(wx, "FileDropTarget") or not hasattr(self, "SetDropTarget"):
+                return
+            frame = self
+
+            class _BoardFileDropTarget(wx.FileDropTarget):  # type: ignore[misc]
+                def OnDropFiles(self, x: int, y: int, filenames: Sequence[str]) -> bool:
+                    _ = x, y
+                    for fname in filenames or ():
+                        low = str(fname).lower()
+                        if upstream_bridge.is_ipc2581_path(fname) or low.endswith(".kicad_pcb"):
+                            if hasattr(wx, "CallAfter"):
+                                wx.CallAfter(frame.load_board_file, str(fname))
+                            else:
+                                frame.load_board_file(str(fname))
+                            return True
+                    return False
+
+            try:
+                self.SetDropTarget(_BoardFileDropTarget())
+            except Exception:
+                pass
+
+        def _rebuild_recent_menu(self) -> None:
+            """Populate the ``Open Recent`` submenu from persisted board history."""
+            menu = self._recent_menu
+            if menu is None:
+                return
+            try:
+                for item in list(menu.GetMenuItems()):
+                    menu.Delete(item.GetId())
+            except Exception:
+                pass
+            self._recent_item_ids.clear()
+
+            recent = [p for p in _load_recent_boards() if os.path.isfile(p)]
+            if not recent:
+                try:
+                    empty_item = menu.Append(wx.ID_ANY, "(No recent boards)")
+                    empty_item.Enable(False)
+                except Exception:
+                    pass
+                return
+
+            for path_str in recent:
+                try:
+                    label = f"{os.path.basename(path_str)}  ({path_str})"
+                    item = menu.Append(wx.ID_ANY, label)
+                    item_id = item.GetId()
+                    self._recent_item_ids.append(item_id)
+                    self.Bind(
+                        wx.EVT_MENU,
+                        lambda _evt, p=path_str: self.load_board_file(p),
+                        item,
+                    )
+                except Exception:
+                    continue
+
         def _build_menu(self) -> None:
             try:
                 menubar = wx.MenuBar()
                 file_menu = wx.Menu()
                 item_open = file_menu.Append(wx.ID_OPEN, "&Open IPC-2581...\tCtrl+O")
+                if hasattr(file_menu, "AppendSubMenu"):
+                    self._recent_menu = wx.Menu()
+                    file_menu.AppendSubMenu(self._recent_menu, "Open &Recent")
+                    self._rebuild_recent_menu()
                 file_menu.AppendSeparator()
                 item_exit = file_menu.Append(wx.ID_EXIT, "E&xit\tCtrl+Q")
                 menubar.Append(file_menu, "&File")
@@ -1617,6 +1795,8 @@ def create_main_frame_class(wx: Any) -> type:
                     heatsink_side=heatsink_side,
                 )
                 self.refresh_summary()
+                _record_recent_board(path)
+                self._rebuild_recent_menu()
                 return True
             except Exception as exc:
                 wx.MessageBox(f"Failed to load board:\n{exc}", "FabThermSim Error")

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fabthermsim"
-version = "0.2.3"
+version = "0.2.4"
 description = "Standalone IPC-2581 PCB thermal and DC-current simulator powered by KiCad_Thermal_Sim"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -46,6 +46,8 @@ dev = [
 
 [project.scripts]
 fabthermsim = "fabthermsim.cli:main"
+
+[project.gui-scripts]
 fabthermsim-gui = "fabthermsim.gui:main"
 
 [tool.setuptools.packages.find]

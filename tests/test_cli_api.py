@@ -245,7 +245,7 @@ def pwl_csv(tmp_path: Path) -> Path:
 
 
 def test_package_exports_and_upstream_info():
-    assert fabthermsim.__version__ == "0.2.3"
+    assert fabthermsim.__version__ == "0.2.4"
     info = api.get_upstream_info()
     assert info["plugin_version"] in {"0.5.6", "0.5.7", "0.5.8", "0.5.9", "0.6.0", "0.6.1", "0.6.2"}
     assert info["pcbnew_shim_active"] is True

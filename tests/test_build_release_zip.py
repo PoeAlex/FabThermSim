@@ -32,7 +32,7 @@ def test_read_project_and_upstream_versions() -> None:
 
     mod = _load_packager_module()
     version = mod.read_project_version(REPO_ROOT / "pyproject.toml")
-    assert version == "0.2.3"
+    assert version == "0.2.4"
     assert fabthermsim.__version__ == version
     upstream_ver = mod.read_upstream_version(REPO_ROOT / "upstream" / "KiCad_Thermal_Sim")
     assert upstream_ver != "unknown"
@@ -69,6 +69,8 @@ def test_build_release_zip_minimal_runtime_layout_and_checksum(tmp_path: Path) -
             "LICENSE",
             "requirements.txt",
             "FabThermSim.py",
+            "FabThermSim.pyw",
+            "assets/fabthermsim.png",
             "fabthermsim/__init__.py",
             "fabthermsim/__main__.py",
             "fabthermsim/api.py",

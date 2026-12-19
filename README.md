@@ -18,10 +18,26 @@ FabThermSim is a fast, layout-oriented **2.5D multi-layer finite-difference (FDM
 
 ## Download & Installation
 
-### Option A: Prebuilt Universal Release ZIP (Recommended for End Users)
+> **100% Local & Offline:** FabThermSim runs entirely on your machine — no cloud uploads, no accounts, and no telemetry.
 
-1. Download the latest `FabThermSim-vX.Y.Z.zip` from [GitHub Releases](https://github.com/PoeAlex/FabThermSim/releases) and extract it.
-   - Bundles prebuilt **Native C++/OpenMP v6** binaries for Windows (`x64`), Linux (`x86_64`), and macOS (`Universal2`) — no C++ compiler required.
+### Option A: Standalone Desktop App (Recommended — No Python Required)
+
+Download the build for your OS from [GitHub Releases](https://github.com/PoeAlex/FabThermSim/releases):
+
+- **Windows (x64)**:
+  - **Installer**: `FabThermSim-vX.Y.Z-Windows-x64-Setup.exe` (Per-User install to `%LOCALAPPDATA%\Programs\FabThermSim` — **no admin rights required**, Start Menu entry, optional desktop icon & `.ipc2581`/`.cvg` association)
+  - **Portable**: `FabThermSim-vX.Y.Z-Windows-x64-Portable.zip` (extract and double-click `FabThermSim.exe`)
+- **Linux (x86_64)**: `FabThermSim-vX.Y.Z-Linux-x86_64.AppImage` (`chmod +x` and run or double-click)
+- **macOS (Apple Silicon / arm64)**: `FabThermSim-vX.Y.Z-macOS-arm64.zip` (extract `FabThermSim.app` into `/Applications`)
+
+*(All standalone builds bundle the trimmed GUI runtime and the matching **Native C++/OpenMP v6** core. Because unsigned open-source builds are not yet code-signed, Windows SmartScreen or macOS Gatekeeper may show a first-run warning — on Windows click **More info → Run anyway**; on macOS right-click → **Open**.)*
+
+### Option B: Universal Python ZIP (Corporate IT / CLI / Scripting)
+
+If your IT environment blocks third-party `.exe` files but allows Python (or KiCad's bundled Python):
+
+1. Download the small (`< 1 MB`) `FabThermSim-vX.Y.Z.zip` from [GitHub Releases](https://github.com/PoeAlex/FabThermSim/releases) and extract it.
+   - Bundles prebuilt **Native C++/OpenMP v6** binaries for Windows (`x64`), Linux (`x86_64`), and macOS (`Universal2`) — no C++ compiler required. (If native DLLs are blocked, pure-NumPy fallback activates automatically.)
 2. Install Python dependencies (Python 3.10+):
 
 ```bash
@@ -34,11 +50,12 @@ pip install wxPython>=4.2
 
 ```bash
 python3 FabThermSim.py                          # Launch desktop GUI
+# On Windows: double-click FabThermSim.pyw for a windowless GUI launch
 python3 FabThermSim.py examples/demo_board.xml  # Open a board in GUI
 python3 FabThermSim.py inspect board.xml        # Headless CLI
 ```
 
-### Option B: From Source (Developers)
+### Option C: From Source (Developers)
 
 Clone **with submodules**:
 

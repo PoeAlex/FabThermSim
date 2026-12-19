@@ -39,18 +39,29 @@ _UPSTREAM_PKG = "KiCad_Thermal_Sim"
 def _resolve_upstream_parent() -> Path:
     """Locate the parent directory containing the ``KiCad_Thermal_Sim`` engine.
 
-    Supports both the flat runtime release layout
-    (``<root>/fabthermsim/`` + ``<root>/engine/KiCad_Thermal_Sim/``) and the
+    Supports PyInstaller frozen bundles, the flat runtime release layout
+    (``<root>/fabthermsim/`` + ``<root>/engine/KiCad_Thermal_Sim/``), and the
     development repository layout
     (``<repo>/src/fabthermsim/`` + ``<repo>/upstream/KiCad_Thermal_Sim/``).
     """
-    candidates = (
-        _PKG_DIR.parent / "engine",
-        _PKG_DIR.parent / "upstream",
-        _REPO_ROOT / "upstream",
-        _REPO_ROOT / "engine",
+    candidates_list: List[Path] = []
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates_list.append(Path(meipass) / "engine")
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates_list.append(exe_dir / "_internal" / "engine")
+        candidates_list.append(exe_dir / "engine")
+
+    candidates_list.extend(
+        (
+            _PKG_DIR.parent / "engine",
+            _PKG_DIR.parent / "upstream",
+            _REPO_ROOT / "upstream",
+            _REPO_ROOT / "engine",
+        )
     )
-    for parent in candidates:
+    for parent in candidates_list:
         pkg_dir = parent / _UPSTREAM_PKG
         if pkg_dir.is_dir() and (pkg_dir / "__init__.py").is_file():
             return parent

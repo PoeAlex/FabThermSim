@@ -382,6 +382,7 @@ def collect_release_entries(
             entries[arc_rel] = src
 
     add_required("LICENSE", "LICENSE")
+    add_optional("assets/fabthermsim.png", "assets/fabthermsim.png")
 
     # Runtime fabthermsim package (flattened from src/fabthermsim -> fabthermsim/)
     src_pkg_dir = repo_root / "src" / "fabthermsim"
@@ -477,6 +478,7 @@ def build_release_zip(
     generated_entries: List[Tuple[str, str, bool]] = [
         ("README.md", build_release_readme(resolved_version), False),
         ("FabThermSim.py", build_launcher_script(), True),
+        ("FabThermSim.pyw", build_launcher_script(), True),
         ("requirements.txt", build_release_requirements(), False),
     ]
 

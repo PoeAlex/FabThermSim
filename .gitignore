@@ -30,6 +30,7 @@ Thermalsim_*/
 thermal_sim_last_settings.json
 *.png
 !docs/images/*.png
+!assets/*.png
 *.html
 debug_log.txt
 

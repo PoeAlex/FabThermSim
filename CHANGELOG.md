@@ -2,6 +2,21 @@
 
 All notable changes to **FabThermSim** are documented in this file.
 
+## [0.2.4] - 2026-12-19
+
+### Added
+- **Standalone Desktop Bundles (No Python Required)**:
+  - **Windows (x64)**: Per-User Inno Setup installer (`FabThermSim-vX.Y.Z-Windows-x64-Setup.exe`, LZMA2/ultra64, no admin rights required, optional `.ipc2581`/`.cvg` association) and portable ZIP (`FabThermSim-vX.Y.Z-Windows-x64-Portable.zip`).
+  - **Linux (x86_64)**: Self-contained AppImage (`FabThermSim-vX.Y.Z-Linux-x86_64.AppImage`, xz-compressed).
+  - **macOS (arm64)**: Standalone `.app` bundle (`FabThermSim-vX.Y.Z-macOS-arm64.zip`).
+  - Trimmed PyInstaller `--onedir` spec (`packaging/fabthermsim.spec`) excluding unused `wx`, `matplotlib`, `fontTools`, `numpy`, locale, and sample-data bloat while preserving full `wx.adv`, `matplotlib` Agg PNG plotting, and Native C++/OpenMP v6 acceleration.
+  - Automated frozen smoke tests in CI (`wx`, `wx.adv`, `matplotlib`, native ABI v6, and full `examples/demo_board.xml` simulation).
+- **Desktop UX Polish**:
+  - Custom high-resolution application icon (`assets/fabthermsim.png` and multi-size `assets/fabthermsim.ico`) applied to the main window, Windows EXE/installer, Linux AppImage, and macOS `.app` bundle.
+  - Drag-and-drop IPC-2581 / `.kicad_pcb` board loading directly onto the main window.
+  - **File → Open Recent** submenu persisting the last 8 opened boards per user.
+  - Windowless `FabThermSim.pyw` launcher in the Universal Python ZIP and `[project.gui-scripts]` entrypoint for `fabthermsim-gui` in `pyproject.toml`.
+
 ## [0.2.3] - 2026-12-14
 
 ### Added

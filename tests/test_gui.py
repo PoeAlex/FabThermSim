@@ -1687,3 +1687,39 @@ def test_default_output_dir_uses_loaded_ipc_board_directory(
     dlg = ctrl.open_settings_dialog()
     assert dlg.output_dir_input.GetValue() == expected_dir
     dlg.close_callback()
+
+
+def test_app_icon_recent_boards_and_frozen_upstream_resolution(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """Verify bundled icon lookup, recent-boards deduplication/cap, and frozen path lookup."""
+    icon_path = gui._find_app_icon_path()
+    assert icon_path is not None
+    assert icon_path.is_file()
+    assert icon_path.name == "fabthermsim.png"
+
+    cfg_file = tmp_path / "cfg" / "recent_boards.json"
+    monkeypatch.delenv("FABTHERMSIM_NO_CONFIG", raising=False)
+    monkeypatch.setattr(gui, "_recent_boards_config_path", lambda: cfg_file)
+
+    assert gui._load_recent_boards() == []
+    paths = [tmp_path / f"board_{i}.xml" for i in range(10)]
+    for p in paths:
+        gui._record_recent_board(str(p), max_items=8)
+    # Re-opening board_2 moves it to front without duplication
+    recent = gui._record_recent_board(str(paths[2]), max_items=8)
+    assert len(recent) == 8
+    assert recent[0] == str(paths[2].resolve())
+    assert recent.count(str(paths[2].resolve())) == 1
+    assert gui._load_recent_boards(max_items=8) == recent
+
+    # Frozen PyInstaller _MEIPASS resolution
+    from fabthermsim import upstream_bridge
+
+    fake_meipass = tmp_path / "bundle_root"
+    fake_engine = fake_meipass / "engine" / "KiCad_Thermal_Sim"
+    fake_engine.mkdir(parents=True)
+    (fake_engine / "__init__.py").write_text("", encoding="utf-8")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(fake_meipass), raising=False)
+    assert upstream_bridge._resolve_upstream_parent() == fake_meipass / "engine"
