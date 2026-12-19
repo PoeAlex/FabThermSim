@@ -32,12 +32,12 @@ Download the build for your OS from [GitHub Releases](https://github.com/PoeAlex
 
 *(All standalone builds bundle the trimmed GUI runtime and the matching **Native C++/OpenMP v6** core. Because unsigned open-source builds are not yet code-signed, Windows SmartScreen or macOS Gatekeeper may show a first-run warning — on Windows click **More info → Run anyway**; on macOS right-click → **Open**.)*
 
-### Option B: Universal Python ZIP (Corporate IT / CLI / Scripting)
+### Option B: Universal Python ZIP (Python / CLI / Scripting)
 
-If your IT environment blocks third-party `.exe` files but allows Python (or KiCad's bundled Python):
+Lightweight cross-platform archive for users who already have Python installed or prefer CLI and scripting workflows:
 
 1. Download the small (`< 1 MB`) `FabThermSim-vX.Y.Z.zip` from [GitHub Releases](https://github.com/PoeAlex/FabThermSim/releases) and extract it.
-   - Bundles prebuilt **Native C++/OpenMP v6** binaries for Windows (`x64`), Linux (`x86_64`), and macOS (`Universal2`) — no C++ compiler required. (If native DLLs are blocked, pure-NumPy fallback activates automatically.)
+   - Bundles prebuilt **Native C++/OpenMP v6** binaries for Windows (`x64`), Linux (`x86_64`), and macOS (`Universal2`) — no C++ compiler required. (Automatic pure-NumPy fallback is included if a native binary cannot be loaded.)
 2. Install Python dependencies (Python 3.10+):
 
 ```bash
