@@ -24,6 +24,7 @@ jobs:
   build-platform:
     name: Build Native & Desktop App (${{ matrix.platform }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -258,6 +259,7 @@ jobs:
 
       - name: Smoke-test frozen desktop executable (wx, matplotlib, native core, demo simulation)
         shell: bash
+        timeout-minutes: 5
         env:
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
@@ -271,8 +273,15 @@ jobs:
           fi
 
           # 1. GUI imports (wx, wx.adv, matplotlib Agg) + native C++/OpenMP ABI v6 check
-          FABTHERMSIM_FROZEN_SMOKE_OUT="$(pwd)/frozen_smoke.json" "$EXE"
-          cat frozen_smoke.json
+          rc=0
+          FABTHERMSIM_FROZEN_SMOKE_OUT="$(pwd)/frozen_smoke.json" "$EXE" || rc=$?
+          if [ -f frozen_smoke.json ]; then
+            cat frozen_smoke.json
+          fi
+          if [ "$rc" -ne 0 ]; then
+            echo "ERROR: Frozen smoke test exited with code $rc" >&2
+            exit "$rc"
+          fi
 
           # 2. Full end-to-end simulation on demo_board.xml inside frozen binary
           "$EXE" run examples/demo_board.xml --steady-state --pad U1.1=2.5W \

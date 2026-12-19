@@ -8,6 +8,7 @@ import multiprocessing
 import os
 from pathlib import Path
 import sys
+import traceback
 from typing import List, Optional
 
 
@@ -32,45 +33,63 @@ def _guard_windowed_streams() -> None:
 
 def _run_frozen_smoke_test(out_path_str: str) -> int:
     """Verify wx, matplotlib, GUI import, and native C++/OpenMP core in a frozen build."""
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt  # noqa: F401
-    import numpy as np
-    import wx  # noqa: F401
-    import wx.adv  # noqa: F401
-
-    import fabthermsim
-    from fabthermsim import gui  # noqa: F401
-
-    info = fabthermsim.get_upstream_info()
-    caps = info.get("capabilities", {})
-    assert caps.get("has_numpy") is True, f"numpy missing: {caps}"
-    assert caps.get("has_matplotlib") is True, f"matplotlib missing: {caps}"
-    assert caps.get("has_native_core") is True, f"native core missing: {caps}"
-    assert int(caps.get("native_core_version") or 0) >= 6, f"unexpected native ABI: {caps}"
-
-    # Verify matplotlib Agg PNG rendering works in the trimmed bundle
     out_path = Path(out_path_str)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    smoke_png = out_path.with_suffix(".png")
-    fig, ax = plt.subplots(figsize=(2, 2))
-    ax.imshow(np.linspace(0, 1, 16).reshape(4, 4), cmap="inferno")
-    ax.set_title("Smoke")
-    fig.savefig(smoke_png, dpi=60)
-    plt.close(fig)
-    assert smoke_png.is_file() and smoke_png.stat().st_size > 100
+    try:
+        import matplotlib
 
-    payload = {
-        "status": "ok",
-        "frozen": bool(getattr(sys, "frozen", False)),
-        "fabthermsim_version": fabthermsim.__version__,
-        "plugin_version": info.get("plugin_version"),
-        "capabilities": caps,
-        "smoke_png_bytes": smoke_png.stat().st_size,
-    }
-    out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    return 0
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt  # noqa: F401
+        import numpy as np
+        import wx  # noqa: F401
+        import wx.adv  # noqa: F401
+
+        import fabthermsim
+        from fabthermsim import gui  # noqa: F401
+
+        info = fabthermsim.get_upstream_info()
+        caps = info.get("capabilities", {})
+        assert caps.get("has_numpy") is True, f"numpy missing: {caps}"
+        assert caps.get("has_matplotlib") is True, f"matplotlib missing: {caps}"
+        assert caps.get("has_native_core") is True, f"native core missing: {caps}"
+        assert int(caps.get("native_core_version") or 0) >= 6, f"unexpected native ABI: {caps}"
+
+        # Verify matplotlib Agg PNG rendering works in the trimmed bundle
+        smoke_png = out_path.with_suffix(".png")
+        fig, ax = plt.subplots(figsize=(2, 2))
+        ax.imshow(np.linspace(0, 1, 16).reshape(4, 4), cmap="inferno")
+        ax.set_title("Smoke")
+        fig.savefig(smoke_png, dpi=60)
+        plt.close(fig)
+        assert smoke_png.is_file() and smoke_png.stat().st_size > 100
+
+        payload = {
+            "status": "ok",
+            "frozen": bool(getattr(sys, "frozen", False)),
+            "fabthermsim_version": fabthermsim.__version__,
+            "plugin_version": info.get("plugin_version"),
+            "capabilities": caps,
+            "smoke_png_bytes": smoke_png.stat().st_size,
+        }
+        out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        return 0
+    except BaseException as exc:
+        tb = traceback.format_exc()
+        err_payload = {
+            "status": "error",
+            "error": repr(exc),
+            "traceback": tb,
+        }
+        try:
+            out_path.write_text(json.dumps(err_payload, indent=2) + "\n", encoding="utf-8")
+        except Exception:
+            pass
+        try:
+            sys.stderr.write(tb + "\n")
+            sys.stderr.flush()
+        except Exception:
+            pass
+        return 1
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -94,9 +113,17 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         return int(gui_main([args[0]]))
 
-    from fabthermsim.cli import main as cli_main
+    try:
+        from fabthermsim.cli import main as cli_main
 
-    return int(cli_main(args))
+        return int(cli_main(args))
+    except Exception:
+        try:
+            sys.stderr.write(traceback.format_exc() + "\n")
+            sys.stderr.flush()
+        except Exception:
+            pass
+        return 1
 
 
 if __name__ == "__main__":

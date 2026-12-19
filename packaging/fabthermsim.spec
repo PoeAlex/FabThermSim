@@ -197,7 +197,6 @@ excludes = [
     "coverage",
     "IPython",
     "jupyter",
-    "unittest",
     "pydoc",
     "doctest",
     "lib2to3",
@@ -282,6 +281,7 @@ exe = EXE(
     strip=(sys.platform != "win32"),
     upx=False,
     console=False,
+    disable_windowed_traceback=True,
     icon=str(ICON_PATH) if ICON_PATH.is_file() else None,
 )
 
