@@ -1632,4 +1632,128 @@ def test_ipc2581_board_polygon_outline_and_cutout_subcell_fraction(tmp_path: Pat
     assert res["temperatures"]["max_c"] > 25.0
 
 
+def test_polygon_and_rect_heatsink_with_board_outline_and_report_version(tmp_path: Path):
+    """Regression: polygon+rect heatsinks with float32 board_fraction must not raise bitwise_or,
+    and generated HTML reports + summaries must include the FabThermSim tool version.
+    """
+    import json
+    import fabthermsim
+
+    pcbnew_shim.ensure_pcbnew_shim(force=True)
+    gm = upstream_bridge.get_geometry_mapper()
+    hapi = upstream_bridge.get_headless_api()
+
+    # L-shaped board: 30x30 mm minus top-right 10x10 mm notch, plus an interior 6x6 mm cutout
+    outline = Polygon2D(
+        points=(
+            Point2D(0.0, -30.0),
+            Point2D(30.0, -30.0),
+            Point2D(30.0, -10.0),
+            Point2D(20.0, -10.0),
+            Point2D(20.0, 0.0),
+            Point2D(0.0, 0.0),
+        ),
+        cutouts=(
+            (
+                Point2D(6.0, -24.0),
+                Point2D(12.0, -24.0),
+                Point2D(12.0, -18.0),
+                Point2D(6.0, -18.0),
+            ),
+        ),
+    )
+    doc = IPC2581Document(
+        revision="C",
+        units_original="MILLIMETER",
+        step_name="L_CUTOUT_HS",
+        stackup=IPC2581Stackup(
+            name="2L",
+            copper_layers=(
+                IPC2581CopperLayer(order=0, name="F.Cu", thickness_mm=0.035, side="TOP"),
+                IPC2581CopperLayer(order=1, name="B.Cu", thickness_mm=0.035, side="BOTTOM"),
+            ),
+            dielectric_layers=(
+                IPC2581DielectricLayer(order=0, name="CORE", layer_type="core", thickness_mm=1.53, sequence=1),
+            ),
+            dielectric_gaps_mm=(1.53,),
+            board_thickness_mm=1.60,
+        ),
+        layers={
+            "F.Cu": IPC2581LayerDef(name="F.Cu", layer_function="CONDUCTOR", side="TOP"),
+            "B.Cu": IPC2581LayerDef(name="B.Cu", layer_function="CONDUCTOR", side="BOTTOM"),
+        },
+        board_outline=outline,
+        board_bbox=BoundingBox(0.0, -30.0, 30.0, 0.0),
+        components={
+            "U1": IPC2581Component(refdes="U1", value="IC", package_ref="SO8", layer_ref="F.Cu", x_mm=10.0, y_mm=-10.0),
+        },
+        pads=(
+            IPC2581Pad(
+                component_ref="U1",
+                pin="1",
+                net_name="VCC",
+                layer_refs=("F.Cu",),
+                x_mm=10.0,
+                y_mm=-10.0,
+                shape="RECT_CENTER",
+                width_mm=3.0,
+                height_mm=3.0,
+            ),
+        ),
+        nets={"VCC": IPC2581Net(name="VCC", net_code=1)},
+    )
+
+    board = adapt_document_to_board(doc)
+    # Polygon heatsink covering both solid PCB (x in [2,16], y in [16,28]) and the interior cutout (x in [6,12], y in [18,24])
+    board.add_heatsink_polygon([(2.0, 16.0), (16.0, 16.0), (16.0, 28.0), (2.0, 28.0)])
+    # Also add a polygon overlapping the top-right notch (x in [16,28], y in [2,12])
+    board.add_heatsink_polygon([(16.0, 2.0), (28.0, 2.0), (28.0, 12.0), (16.0, 12.0)])
+    # Rectangular heatsink on solid PCB interior (x in [2,10], y in [2,10])
+    board.add_heatsink_region(2.0, 2.0, 8.0, 8.0)
+
+    copper_ids, _ = hapi._detect_copper_layers(board)
+    state = gm.build_geometry_state(
+        board=board,
+        copper_ids=copper_ids,
+        rows=30,
+        cols=30,
+        x_min=0.0,
+        y_min=0.0,
+        res=1.0,
+        settings={"use_heatsink": True},
+        pads_list=[],
+    )
+    assert state.board_fraction is not None
+    # Polygon heatsink inside solid PCB (x=4, y=20 -> row=20, col=4)
+    assert state.heatsink_mask[20, 4] > 0.0
+    # Rectangular heatsink inside solid PCB (x=5, y=5 -> row=5, col=5)
+    assert state.heatsink_mask[5, 5] > 0.0
+    # Interior cutout overlapped by polygon heatsink (x=9, y=21 -> row=21, col=9) must be clipped to 0
+    assert state.heatsink_mask[21, 9] == pytest.approx(0.0)
+    # Top-right notch overlapped by polygon heatsink (x=25, y=5 -> row=5, col=25) must be clipped to 0
+    assert state.heatsink_mask[5, 25] == pytest.approx(0.0)
+    # Every cell must stay clipped to board_fraction
+    assert np.all(state.heatsink_mask <= state.board_fraction + 1e-6)
+
+    out_dir = tmp_path / "l_cutout_hs_out"
+    res = hapi.run_headless_simulation(
+        board,
+        {"power_pads": {"U1.1": 1.0}, "steady_state": True, "use_heatsink": True, "res": 1.0},
+        out_dir=out_dir,
+        generate_plots=False,
+        generate_html=True,
+    )
+    assert res["status"] == "ok"
+    assert res["fabthermsim_version"] == fabthermsim.__version__
+
+    summary_data = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary_data["fabthermsim_version"] == fabthermsim.__version__
+
+    report_html = (out_dir / "thermal_report.html").read_text(encoding="utf-8")
+    expected_ver = f"FabThermSim v{fabthermsim.__version__}"
+    assert f"<span class='pill pill--accent'>{expected_ver}" in report_html
+    assert f"<strong>Tool:</strong> {expected_ver}" in report_html
+
+
+
 

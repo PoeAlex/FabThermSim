@@ -11,6 +11,7 @@ modules without modifying anything inside ``upstream/KiCad_Thermal_Sim``.
 from __future__ import annotations
 
 import functools
+import html
 import importlib
 import inspect
 import os
@@ -340,7 +341,7 @@ def _rebuild_polygon_heatsink_mask(
     if state.rows <= 0 or state.cols <= 0 or state.res <= 0.0:
         return
 
-    state.heatsink_mask[...] = False
+    state.heatsink_mask = np.zeros((state.rows, state.cols), dtype=bool)
 
     # 1. Preserve Eco1 zone handling identically to upstream geometry_mapper
     try:
@@ -409,6 +410,10 @@ def _rebuild_polygon_heatsink_mask(
             if state.area_mask is not None:
                 inside &= state.area_mask[rs_o:re_o, cs_o:ce_o]
             state.heatsink_mask[rs_o:re_o, cs_o:ce_o] |= inside
+
+    board_fraction = getattr(state, "board_fraction", None)
+    if board_fraction is not None:
+        state.heatsink_mask = np.minimum(state.heatsink_mask, board_fraction)
 
 
 def _patch_geometry_mapper_in_memory() -> None:
@@ -1189,6 +1194,9 @@ def _patch_headless_api_and_plugin_in_memory() -> None:
             summary = orig_summary(*args, **kwargs)
             if isinstance(summary, dict):
                 summary["heatsink_side"] = side
+                fts_ver = _resolve_fabthermsim_version()
+                if fts_ver:
+                    summary["fabthermsim_version"] = fts_ver
                 hs_dict = summary.get("heatsink")
                 if isinstance(hs_dict, dict):
                     hs_dict["side"] = side
@@ -1276,6 +1284,102 @@ def _patch_headless_api_and_plugin_in_memory() -> None:
         tp_mod._fabthermsim_side_patched = True  # type: ignore[attr-defined]
 
 
+def _resolve_fabthermsim_version() -> str:
+    """Resolve the active ``fabthermsim.__version__`` lazily without circular imports."""
+    pkg = sys.modules.get("fabthermsim")
+    ver = getattr(pkg, "__version__", None) if pkg is not None else None
+    if ver:
+        return str(ver)
+    try:
+        from . import __version__ as pkg_ver
+
+        if pkg_ver:
+            return str(pkg_ver)
+    except Exception:
+        pass
+    return ""
+
+
+def _resolve_upstream_plugin_version() -> str:
+    """Resolve the bundled ``KiCad_Thermal_Sim`` ``PLUGIN_VERSION`` lazily."""
+    hapi = sys.modules.get(f"{_UPSTREAM_PKG}.headless_api")
+    if hapi is None:
+        try:
+            hapi = importlib.import_module(f"{_UPSTREAM_PKG}.headless_api")
+        except Exception:
+            hapi = None
+    ver = getattr(hapi, "PLUGIN_VERSION", None) if hapi is not None else None
+    return str(ver).strip() if ver else ""
+
+
+def _format_tool_version_label() -> Tuple[str, str]:
+    """Return ``(fts_version, display_label)`` for HTML reports."""
+    fts_ver = _resolve_fabthermsim_version()
+    engine_ver = _resolve_upstream_plugin_version()
+    if fts_ver and engine_ver:
+        return fts_ver, f"FabThermSim v{fts_ver} (ThermalSim v{engine_ver})"
+    if fts_ver:
+        return fts_ver, f"FabThermSim v{fts_ver}"
+    if engine_ver:
+        return engine_ver, f"ThermalSim v{engine_ver}"
+    return "", "FabThermSim"
+
+
+def _patch_thermal_report_in_memory() -> None:
+    """Wrap ``thermal_report.write_html_report`` to display the FabThermSim tool version."""
+    rep_mod = importlib.import_module(f"{_UPSTREAM_PKG}.thermal_report")
+    if getattr(rep_mod, "_fabthermsim_report_patched", False):
+        wrapper_fn = rep_mod.write_html_report
+        orig_write = getattr(rep_mod, "_fabthermsim_orig_write_html_report", None)
+    else:
+        orig_write = rep_mod.write_html_report
+        orig_sig = inspect.signature(orig_write)
+
+        @functools.wraps(orig_write)
+        def _wrapped_write_html_report(*args: Any, **kwargs: Any) -> Any:
+            bound = orig_sig.bind(*args, **kwargs)
+            bound.apply_defaults()
+            explicit_sw_ver = bound.arguments.get("software_version")
+            fts_ver, tool_label = _format_tool_version_label()
+            if not explicit_sw_ver and fts_ver:
+                bound.arguments["software_version"] = fts_ver
+            report_path = orig_write(*bound.args, **bound.kwargs)
+            if report_path and not explicit_sw_ver and tool_label:
+                try:
+                    html_text = Path(report_path).read_text(encoding="utf-8")
+                    old_pill = (
+                        f"<span class='pill pill--accent'>ThermalSim v{html.escape(fts_ver)}</span>"
+                        if fts_ver
+                        else "<span class='pill pill--accent'>ThermalSim</span>"
+                    )
+                    new_pill = f"<span class='pill pill--accent'>{html.escape(tool_label)}</span>"
+                    updated = html_text.replace(old_pill, new_pill, 1)
+                    if "<strong>Tool:</strong>" not in updated:
+                        meta_marker = "<div class='report-meta'>"
+                        tool_line = f"<div><strong>Tool:</strong> {html.escape(tool_label)}</div>"
+                        updated = updated.replace(meta_marker, meta_marker + tool_line, 1)
+                    if updated != html_text:
+                        Path(report_path).write_text(updated, encoding="utf-8")
+                except Exception:
+                    pass
+            return report_path
+
+        _wrapped_write_html_report._fabthermsim_report_wrapper = True  # type: ignore[attr-defined]
+        rep_mod.write_html_report = _wrapped_write_html_report
+        rep_mod._fabthermsim_orig_write_html_report = orig_write  # type: ignore[attr-defined]
+        rep_mod._fabthermsim_report_patched = True  # type: ignore[attr-defined]
+        wrapper_fn = _wrapped_write_html_report
+
+    # Propagate wrapper to any already-loaded upstream modules that imported it by name
+    for mod_suffix in ("thermal_plugin", "headless_api"):
+        full_name = f"{_UPSTREAM_PKG}.{mod_suffix}"
+        loaded = sys.modules.get(full_name)
+        if loaded is not None and hasattr(loaded, "write_html_report"):
+            current = getattr(loaded, "write_html_report")
+            if current is orig_write or not getattr(current, "_fabthermsim_report_wrapper", False):
+                setattr(loaded, "write_html_report", wrapper_fn)
+
+
 def _patch_heatsink_side_in_memory() -> None:
     """Install all in-memory wrappers needed for exact ``heatsink_side='top'`` solves."""
     global _HEATSINK_SIDE_PATCHED
@@ -1324,6 +1428,7 @@ def init_upstream(headless: bool = True, force_shim: bool = False) -> ModuleType
     pkg = importlib.import_module(_UPSTREAM_PKG)
     _patch_stackup_parser_in_memory()
     _patch_geometry_mapper_in_memory()
+    _patch_thermal_report_in_memory()
     _patch_heatsink_side_in_memory()
     _INITIALIZED = True
     return pkg
@@ -1348,6 +1453,7 @@ def get_upstream_module(submodule_name: str, *, headless: bool = True) -> Module
     mod = importlib.import_module(f"{_UPSTREAM_PKG}.{submodule_name}")
     _patch_stackup_parser_in_memory()
     _patch_geometry_mapper_in_memory()
+    _patch_thermal_report_in_memory()
     _patch_heatsink_side_in_memory()
     return mod
 

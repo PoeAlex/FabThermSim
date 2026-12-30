@@ -1,7 +1,7 @@
 ; Per-User Inno Setup 6 installer script for FabThermSim (no Admin rights required)
 
 #ifndef AppVersion
-  #define AppVersion "0.2.4"
+  #define AppVersion "0.2.5"
 #endif
 #ifndef DistDir
   #define DistDir "..\dist\FabThermSim"

@@ -2,6 +2,15 @@
 
 All notable changes to **FabThermSim** are documented in this file.
 
+## [0.2.5] - 2026-12-30
+
+### Added
+- **Tool Version in HTML Report & Summary**: Display `FabThermSim vX.Y.Z (ThermalSim vA.B.C)` in the HTML report header pill and metadata block (`Tool:`) for both GUI and headless runs, and record `fabthermsim_version` in `summary.json`.
+
+### Fixed
+- **Polygon Heatsink Mapping with Board Outlines**: Fix `TypeError: ufunc 'bitwise_or' not supported` during geometry mapping when polygon heatsink regions are combined with IPC-2581 board outlines/cutouts or non-grid-aligned board dimensions (re-initialize `state.heatsink_mask` as `bool` in `_rebuild_polygon_heatsink_mask()` before rasterizing zones, rectangles, and polygons, and re-clip against `state.board_fraction`).
+- **Standalone Packaging**: Retain Matplotlib `LastResortHE-Regular.ttf` fallback font and `unittest` (required by `pyparsing`) in PyInstaller bundles, disable windowed error modal, and use zstd compression for Linux AppImage.
+
 ## [0.2.4] - 2026-12-19
 
 ### Added
